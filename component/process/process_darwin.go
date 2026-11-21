@@ -49,6 +49,9 @@ func findProcessName(network string, ip netip.Addr, port int, inspect processIns
 		return 0, "", err
 	}
 	pid, err := findDarwinSocketOwner(value, network, ip, uint16(port))
+	if err == ErrNotFound {
+		pid, err = findProcessByFd(network, ip.Unmap(), port)
+	}
 	if err != nil {
 		return 0, "", err
 	}

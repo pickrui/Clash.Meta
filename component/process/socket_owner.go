@@ -7,9 +7,12 @@
 package process
 
 import (
+	"fmt"
 	"iter"
 	"net/netip"
 )
+
+var errAmbiguousSocketOwner = fmt.Errorf("%w: more than one process holds the socket", ErrNotFound)
 
 type socketOwner struct {
 	address netip.Addr
@@ -41,8 +44,11 @@ func selectSocketOwner(network string, ip netip.Addr, port uint16, candidates it
 			ambiguous = true
 		}
 	}
-	if selectedRank == 0 || ambiguous {
+	if selectedRank == 0 {
 		return socketOwner{}, ErrNotFound
+	}
+	if ambiguous {
+		return socketOwner{}, errAmbiguousSocketOwner
 	}
 	return selected, nil
 }
