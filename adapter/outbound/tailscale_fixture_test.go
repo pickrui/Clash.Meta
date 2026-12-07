@@ -25,6 +25,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	RC "github.com/metacubex/mihomo/rules/common"
 	D "github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -355,6 +356,15 @@ func (fixtureLocalResolver) ResetConnection() {}
 func TestTailscaleFixtureNetcheckClosesFailedProbes(t *testing.T) {
 	const authKey = "tskey-auth-fixture"
 	fixture := startTailscaleFixture(t, "-auth-key", authKey, "-failed-probes")
+	readCounts := func(check require.TestingT) (counts struct{ Accepted, Open int64 }) {
+		response, err := http.Get(fixture.Admin + "/failed-probes")
+		require.NoError(check, err)
+		defer response.Body.Close()
+		require.Equal(check, http.StatusOK, response.StatusCode)
+		require.NoError(check, json.NewDecoder(response.Body).Decode(&counts))
+		return counts
+	}
+	require.Zero(t, readCounts(t).Accepted, "the fixture must not probe its own listener")
 	useTailscaleHome(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -369,23 +379,12 @@ func TestTailscaleFixtureNetcheckClosesFailedProbes(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tailscale.Close() })
 	tailscale.Warm()
-	waitTailscaleStatus(t, ctx, tailscale, runningWithPeer)
-
-	var accepted, open int64
-	require.Eventually(t, func() bool {
-		response, err := http.Get(fixture.Admin + "/failed-probes")
-		if err != nil {
-			return false
-		}
-		defer response.Body.Close()
-		var counts map[string]int64
-		if json.NewDecoder(response.Body).Decode(&counts) != nil {
-			return false
-		}
-		accepted, open = counts["accepted"], counts["open"]
-		return accepted > 0 && open == 0
-	}, 60*time.Second, 200*time.Millisecond, "failed probes stay open")
-	t.Logf("accepted %d probes, %d left open", accepted, open)
+	waitTailscaleStatus(t, ctx, tailscale, func(status *TailscaleStatus) bool { return status.State == "Running" })
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		counts := readCounts(check)
+		require.Positive(check, counts.Accepted, "no client probe reached the listener")
+		require.Zero(check, counts.Open, "accepted %d client probes", counts.Accepted)
+	}, 60*time.Second, 200*time.Millisecond)
 }
 
 func TestTailscaleFixtureAuthKeyAfterInteractiveStart(t *testing.T) {

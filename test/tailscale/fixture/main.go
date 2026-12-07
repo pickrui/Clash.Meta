@@ -1,5 +1,5 @@
 // Command fixture runs the official Tailscale test control server, DERP and
-// STUN servers and one tsnet peer, so the tailscale outbound can be exercised
+// STUN servers and an optional tsnet peer, so the tailscale outbound can be exercised
 // without an account. It is a separate process because tailscale.com and the
 // metacubex fork publish the same expvar names and cannot share a binary.
 //
@@ -59,7 +59,7 @@ func main() {
 	derpMap := runDERPAndSTUN(ctx)
 	var probes *failingDERP
 	if *failedProbes {
-		probes = addFailingDERP(derpMap)
+		probes = addFailingDERP(ctx, derpMap)
 	}
 	control := &testcontrol.Server{
 		DERPMap:        derpMap,
@@ -71,6 +71,11 @@ func main() {
 	}
 	control.HTTPTestServer = httptest.NewServer(control)
 	defer control.HTTPTestServer.Close()
+	if probes != nil {
+		// A reference peer would send its own probes to the counted listener.
+		serveFixture(control, probes, description{})
+		return
+	}
 
 	peer := &tsnet.Server{
 		Dir:        must(os.MkdirTemp("", "tailscale-fixture-")),
@@ -114,6 +119,10 @@ func main() {
 		})
 	}
 
+	serveFixture(control, nil, description{Peer4: peer4.String(), Peer6: peer6.String()})
+}
+
+func serveFixture(control *testcontrol.Server, probes *failingDERP, info description) {
 	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/complete-auth":
@@ -123,6 +132,10 @@ func main() {
 		case "/expire":
 			control.SetExpireAllNodes(true)
 		case "/failed-probes":
+			if probes == nil {
+				http.NotFound(w, r)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]int64{"accepted": probes.accepted.Load(), "open": probes.open.Load()})
 		default:
 			http.NotFound(w, r)
@@ -130,13 +143,8 @@ func main() {
 	}))
 	defer admin.Close()
 
-	must(0, json.NewEncoder(os.Stdout).Encode(description{
-		Control: control.HTTPTestServer.URL,
-		Admin:   admin.URL,
-		Peer4:   peer4.String(),
-		Peer6:   peer6.String(),
-		Suffix:  magicDNSSuffix,
-	}))
+	info.Control, info.Admin, info.Suffix = control.HTTPTestServer.URL, admin.URL, magicDNSSuffix
+	must(0, json.NewEncoder(os.Stdout).Encode(info))
 	_, _ = io.Copy(io.Discard, os.Stdin)
 }
 
@@ -191,10 +199,14 @@ type failingDERP struct {
 
 // addFailingDERP makes netcheck measure DERP over HTTPS, as it does when UDP
 // is blocked, against one more region that answers TLS with plain text.
-func addFailingDERP(derpMap *tailcfg.DERPMap) *failingDERP {
+func addFailingDERP(ctx context.Context, derpMap *tailcfg.DERPMap) *failingDERP {
 	silent := must(net.ListenPacket("udp4", "127.0.0.1:0"))
 	derpMap.Regions[1].Nodes[0].STUNPort = silent.LocalAddr().(*net.UDPAddr).Port
 	listener := must(net.Listen("tcp4", "127.0.0.1:0"))
+	context.AfterFunc(ctx, func() {
+		silent.Close()
+		listener.Close()
+	})
 	probes := new(failingDERP)
 	go func() {
 		for {
