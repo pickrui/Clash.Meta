@@ -437,15 +437,17 @@ func TestInboundShadowSocks_MultiUsers(t *testing.T) {
 
 func TestInboundShadowSocks_KcpTun(t *testing.T) {
 	t.Run("invalid connection count", func(t *testing.T) {
-		client, err := outbound.NewShadowSocks(outbound.ShadowSocksOption{
-			Name: "invalid-kcptun", Server: "127.0.0.1", Port: 1,
-			Cipher: "none", Plugin: kcptun.Mode, PluginOpts: map[string]any{"conn": -1},
-		})
-		if client != nil {
-			_ = client.Close()
-		}
-		if err == nil || !strings.Contains(err.Error(), "conn must not be negative") {
-			t.Fatalf("invalid connection count was not rejected: %v", err)
+		for conn, reason := range map[int]string{-1: "conn must not be negative", 65536: "conn must not exceed 65535"} {
+			client, err := outbound.NewShadowSocks(outbound.ShadowSocksOption{
+				Name: "invalid-kcptun", Server: "127.0.0.1", Port: 1,
+				Cipher: "none", Plugin: kcptun.Mode, PluginOpts: map[string]any{"conn": conn},
+			})
+			if client != nil {
+				_ = client.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), reason) {
+				t.Fatalf("connection count %d was not rejected: %v", conn, err)
+			}
 		}
 	})
 	if winGo120 {

@@ -457,6 +457,12 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 		if err := decoder.Decode(option.PluginOpts, kcptunOpt); err != nil {
 			return nil, fmt.Errorf("ss %s initialize kcptun-plugin error: %w", addr, err)
 		}
+		if kcptunOpt.Conn < 0 {
+			return nil, fmt.Errorf("ss %s initialize kcptun-plugin error: conn must not be negative", addr)
+		}
+		if kcptunOpt.Conn > 65535 {
+			return nil, fmt.Errorf("ss %s initialize kcptun-plugin error: conn must not exceed 65535", addr)
+		}
 
 		kcptunClient = kcptun.NewClient(kcptun.Config{
 			Key:          kcptunOpt.Key,
