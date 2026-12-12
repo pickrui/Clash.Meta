@@ -47,7 +47,7 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go test -c -o /tmp/tfo-windows.test.exe 
 ```
 
 Cross-compilation and the portable layout check do not execute Windows socket
-I/O. Run the same suite on Windows with the pinned Go 1.27.4 before claiming that
+I/O. Run the same suite on Windows with the pinned Go 1.27.5 before claiming that
 runtime validation. Retire this replacement once upstream carries a layout guard
 against subsequent Go patch changes, or the local fallback and Darwin fixes are
 no longer needed.
