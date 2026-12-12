@@ -124,7 +124,7 @@ func TestBootstrapCloseQueriesStopsOwnedQueries(t *testing.T) {
 
 func TestBootstrapClearDoesNotJoinOrCachePreClearQueries(t *testing.T) {
 	client := &delayedClearClient{entered: make(chan struct{}), release: make(chan struct{})}
-	b := &bootstrapResolver{Resolver: NewResolverFromClient(client), system: func() resolver.Resolver { return nil }}
+	b := &bootstrapResolver{Resolver: NewResolverFromClient(client)}
 	defer b.CloseQueries()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

@@ -7,8 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/metacubex/mihomo/component/resolver"
-	C "github.com/metacubex/mihomo/constant"
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/log"
 
 	D "github.com/miekg/dns"
@@ -17,7 +16,7 @@ import (
 type client struct {
 	port   string
 	host   string
-	dialer *dnsDialer
+	dialer dialer.NetDialer
 	schema string
 }
 
@@ -88,12 +87,12 @@ func (c *client) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) 
 
 func (c *client) ResetConnection() {}
 
-func newClient(addr string, resolver resolver.Resolver, netType string, params map[string]string, proxyAdapter C.ProxyAdapter, proxyName string) *client {
+func newClient(addr, netType string, dial dialer.NetDialer) *client {
 	host, port, _ := net.SplitHostPort(addr)
 	c := &client{
 		port:   port,
 		host:   host,
-		dialer: newDNSDialer(resolver, proxyAdapter, proxyName),
+		dialer: dial,
 		schema: "udp",
 	}
 	if strings.HasPrefix(netType, "tcp") {

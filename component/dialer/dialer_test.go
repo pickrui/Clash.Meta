@@ -8,9 +8,47 @@ import (
 	"net/netip"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/component/trie"
 )
+
+func TestDialIPContextPinsTargetAndKeepsSocketHook(t *testing.T) {
+	tree := trie.New[resolver.HostValue]()
+	override, err := resolver.NewHostValue([]string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tree.Insert("127.0.0.2", override); err != nil {
+		t.Fatal(err)
+	}
+	previous := resolver.DefaultHosts.Load()
+	defer resolver.DefaultHosts.Store(previous)
+	resolver.DefaultHosts.Store(resolver.NewHosts(tree))
+	hook := DefaultSocketHook
+	defer func() { DefaultSocketHook = hook }()
+	stop := errors.New("stop before connect")
+	var got string
+	DefaultSocketHook = func(_, address string, _ syscall.RawConn) error {
+		got = address
+		return stop
+	}
+	for _, network := range []string{"tcp", "udp"} {
+		const target = "127.0.0.2:1053"
+		if _, err := DialContext(t.Context(), network, target); !errors.Is(err, stop) || got != "127.0.0.1:1053" {
+			t.Fatalf("ordinary %s target=%s err=%v", network, got, err)
+		}
+		if _, err := DialIPContext(t.Context(), network, target); !errors.Is(err, stop) || got != target {
+			t.Fatalf("pinned %s target=%s err=%v", network, got, err)
+		}
+	}
+	if _, err := DialIPContext(t.Context(), "tcp", "example.invalid:853"); err == nil || errors.Is(err, stop) {
+		t.Fatal("a non-literal address reached the socket hook")
+	}
+}
 
 func TestDualStackDialContextClosesFallbackWhenPrimaryWins(t *testing.T) {
 	fallback, fallbackPeer := net.Pipe()

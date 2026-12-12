@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -141,10 +142,27 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
 	return lc, address, nil
 }
 
+// DialIPContext pins an already selected IP and port. Skip hosts, DNS and
+// IP4P rewriting, but retain socket protection, interface binding and marks.
+func DialIPContext(ctx context.Context, network, address string) (net.Conn, error) {
+	target, err := netip.ParseAddrPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ip := target.Addr().Unmap()
+	if ip.Is6() && resolver.DisableIPv6.Load() {
+		return nil, resolver.ErrIPVersion
+	}
+	return dialResolved(ctx, network, ip, strconv.Itoa(int(target.Port())), option{})
+}
+
 func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
-	var address string
 	destination, port = resolver.LookupIP4P(destination, port)
-	address = net.JoinHostPort(destination.String(), port)
+	return dialResolved(ctx, network, destination, port, opt)
+}
+
+func dialResolved(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {
+	address := net.JoinHostPort(destination.String(), port)
 
 	netDialer := opt.netDialer
 	switch netDialer.(type) {

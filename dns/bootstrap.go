@@ -5,17 +5,18 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/resolver"
 )
 
-// NewBootstrapResolver keeps endpoint discovery off the tunnel before trying the
-// system path, within the caller's remaining deadline.
+// NewBootstrapResolver queries fixed IPs directly. A nil system callback
+// forbids fallback and gives the fixed servers up to one second.
 func NewBootstrapResolver(servers []string, system func() resolver.Resolver) resolver.Resolver {
-	upstreams := make([]NameServer, 0, len(servers))
+	r := &Resolver{ipv6: true, cache: Config{}.newCache()}
 	for _, server := range servers {
-		upstreams = append(upstreams, NameServer{Net: "udp", Addr: server})
+		r.main = append(r.main, newClient(server, "udp", dialer.NetDialerFunc(dialer.DialIPContext)))
 	}
-	return &bootstrapResolver{Resolver: NewResolver(Config{Main: upstreams, IPv6: true}).Resolver, system: system}
+	return &bootstrapResolver{Resolver: r, system: system}
 }
 
 type bootstrapResolver struct {
@@ -41,10 +42,9 @@ func (b *bootstrapResolver) lookup(ctx context.Context, host string, family int)
 			return r.LookupIP(ctx, host)
 		}
 	}
-	// The fixed servers get a second, or half of what the caller has left when that
-	// is less: the system resolver behind them must still have time to answer.
+	// Reserve time for the system resolver only when it is allowed.
 	limit := time.Second
-	if deadline, ok := ctx.Deadline(); ok {
+	if deadline, ok := ctx.Deadline(); ok && b.system != nil {
 		limit = min(limit, time.Until(deadline)/2)
 	}
 	primary, cancel := context.WithTimeout(ctx, limit)
@@ -59,8 +59,10 @@ func (b *bootstrapResolver) lookup(ctx context.Context, host string, family int)
 	if err := b.queryContext().Err(); err != nil {
 		return nil, err
 	}
-	if fallback := b.system(); fallback != nil && fallback != b {
-		return lookup(fallback, ctx)
+	if b.system != nil {
+		if fallback := b.system(); fallback != nil && fallback != b {
+			return lookup(fallback, ctx)
+		}
 	}
 	return ips, err
 }
