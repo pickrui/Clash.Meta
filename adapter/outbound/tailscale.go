@@ -426,11 +426,12 @@ func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	observed := time.Now()
 	status, err := lc.Status(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return tailscaleStatusFrom(status), nil
+	return session.statusFrom(status, observed), nil
 }
 
 // HasExitNode reports whether Internet traffic sent to this outbound has a
@@ -568,6 +569,7 @@ func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 	if addr, ok := t.routedAddr(ctx, metadata); ok {
 		address = netip.AddrPortFrom(addr, metadata.DstPort).String()
 	}
+	peers := session.peersForDial(ctx)
 	var conn net.Conn
 	conn, err = dialer.NewDialer(options...).DialContext(ctx, "tcp", address)
 	if err != nil {
@@ -575,6 +577,11 @@ func (t *Tailscale) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.
 	}
 	if conn == nil {
 		return nil, errors.New("conn is nil")
+	}
+	if peers != nil {
+		if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+			peers.connected(addr.AddrPort().Addr().Unmap())
+		}
 	}
 	return NewConn(conn, t), nil
 }

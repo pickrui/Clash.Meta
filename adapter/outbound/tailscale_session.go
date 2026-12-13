@@ -245,6 +245,8 @@ type tailscaleSession struct {
 	backendInitCh   chan struct{}
 	backendInitErr  error
 
+	firstDial     sync.Once
+	peers         atomic.Pointer[peerIndex]
 	routes        atomic.Pointer[tailnet.Routes]
 	refreshRoutes chan struct{}
 }
@@ -524,10 +526,12 @@ func (s *tailscaleSession) updateRoutes() {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, tailscaleStatusTimeout)
 	defer cancel()
+	observed := time.Now()
 	status, err := lc.Status(ctx)
 	if err != nil {
 		return
 	}
+	s.trackPeers(status, observed)
 	s.routes.Store(buildTailnetRoutes(status, s.option.AcceptRoutes != nil && *s.option.AcceptRoutes))
 }
 
@@ -578,8 +582,10 @@ func buildTailnetRoutes(status *ipnstate.Status, acceptRoutes bool) *tailnet.Rou
 	return tailnet.NewRoutes(suffixes, names, addrs, subnets)
 }
 
-func tailscaleStatusFrom(status *ipnstate.Status) *TailscaleStatus {
+func (s *tailscaleSession) statusFrom(status *ipnstate.Status, observed time.Time) *TailscaleStatus {
+	index := s.trackPeers(status, observed)
 	result := &TailscaleStatus{
+		AcceptRoutes:   s.option.AcceptRoutes != nil && *s.option.AcceptRoutes,
 		State:          status.BackendState,
 		AuthURL:        status.AuthURL,
 		MagicDNSSuffix: tailscaleMagicDNSSuffix(status),
@@ -596,7 +602,12 @@ func tailscaleStatusFrom(status *ipnstate.Status) *TailscaleStatus {
 		result.KeyExpired = status.Self.Expired
 	}
 	for _, peer := range status.Peer {
-		result.Peers = append(result.Peers, tailscaleDeviceFrom(peer))
+		device := tailscaleDeviceFrom(peer)
+		if tracked := index.lookup(peer); tracked != nil {
+			device.Ticket = tracked.ticket
+			device.LastTCP = tracked.lastTCP.Load()
+		}
+		result.Peers = append(result.Peers, device)
 	}
 	sort.Slice(result.Peers, func(i, j int) bool {
 		if result.Peers[i].Online != result.Peers[j].Online {
@@ -608,17 +619,30 @@ func tailscaleStatusFrom(status *ipnstate.Status) *TailscaleStatus {
 }
 
 func tailscaleDeviceFrom(peer *ipnstate.PeerStatus) TailscaleDevice {
-	return TailscaleDevice{
+	device := TailscaleDevice{
+		Expired:        peer.Expired,
+		PeerRelay:      peer.PeerRelay != "",
 		Name:           tailnet.NormalizeName(peer.DNSName),
 		HostName:       peer.HostName,
 		OS:             peer.OS,
 		Addresses:      tailscaleAddresses(peer.TailscaleIPs),
 		Online:         peer.Online,
-		Direct:         peer.CurAddr != "",
+		Direct:         peer.CurAddr != "" && peer.PeerRelay == "",
 		Relay:          peer.Relay,
 		ExitNodeOption: peer.ExitNodeOption,
 		ExitNode:       peer.ExitNode,
 	}
+	if !peer.LastHandshake.IsZero() {
+		device.LastHandshake = peer.LastHandshake.UnixMilli()
+	}
+	if peer.PrimaryRoutes != nil {
+		for _, route := range peer.PrimaryRoutes.AsSlice() {
+			if route.IsValid() && route.Bits() > 0 {
+				device.PrimaryRoutes = append(device.PrimaryRoutes, route.Masked().String())
+			}
+		}
+	}
+	return device
 }
 
 func tailscaleAddresses(addrs []netip.Addr) []string {

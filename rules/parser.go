@@ -2,6 +2,7 @@ package rules
 
 import (
 	"fmt"
+	"strings"
 
 	C "github.com/metacubex/mihomo/constant"
 	RC "github.com/metacubex/mihomo/rules/common"
@@ -14,6 +15,9 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
 		return nil, fmt.Errorf("missing subsequent parameters: %s", tp)
 	}
 
+	if inner, ok := strings.CutPrefix(tp, "TEMP-"); ok {
+		return parseTemporary(inner, payload, target, params)
+	}
 	switch tp {
 	case "DOMAIN":
 		parsed = RC.NewDomain(payload, target)

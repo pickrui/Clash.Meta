@@ -57,6 +57,10 @@ func (t *Tailscale) HasExitNode() bool {
 	return false
 }
 
+func (t *Tailscale) PingDevice(ctx context.Context, ticket string) (*TailscalePing, error) {
+	return nil, errTailscaleDisabled
+}
+
 func (t *Tailscale) PingPeers(ctx context.Context) (time.Duration, error) {
 	return 0, errTailscaleDisabled
 }

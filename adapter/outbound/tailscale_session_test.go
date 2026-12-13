@@ -17,6 +17,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/ipnstate"
+	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/types/key"
 	"github.com/metacubex/tailscale/types/views"
 	"github.com/stretchr/testify/require"
@@ -236,7 +237,8 @@ func TestBuildTailnetRoutesClaimsApprovedSubnets(t *testing.T) {
 }
 
 func TestTailscaleStatusOmitsCredentials(t *testing.T) {
-	status := tailscaleStatusFrom(&ipnstate.Status{
+	session := new(tailscaleSession)
+	status := session.statusFrom(&ipnstate.Status{
 		BackendState:   ipn.Running.String(),
 		TailscaleIPs:   []netip.Addr{netip.MustParseAddr("100.64.0.1")},
 		CurrentTailnet: &ipnstate.TailnetStatus{Name: "user@example.com", MagicDNSSuffix: "tail1234.ts.net"},
@@ -245,7 +247,7 @@ func TestTailscaleStatusOmitsCredentials(t *testing.T) {
 			key.NewNode().Public(): testPeer("b.tail1234.ts.net.", false, "100.64.0.3"),
 			key.NewNode().Public(): testPeer("a.tail1234.ts.net.", true, "100.64.0.2"),
 		},
-	})
+	}, time.Now())
 	require.Equal(t, "Running", status.State)
 	require.Equal(t, "user@example.com", status.Tailnet)
 	require.Equal(t, "tail1234.ts.net", status.MagicDNSSuffix)
@@ -253,6 +255,137 @@ func TestTailscaleStatusOmitsCredentials(t *testing.T) {
 	require.Equal(t, []string{"100.64.0.1"}, status.Self.Addresses)
 	require.Equal(t, "a.tail1234.ts.net", status.Peers[0].Name, "online peers first")
 	require.Equal(t, "b.tail1234.ts.net", status.Peers[1].Name)
+}
+
+type testPeerClient struct {
+	status    *ipnstate.Status
+	result    ipnstate.PingResult
+	statusErr error
+	pingErr   error
+	onPing    func()
+	calls     int
+}
+
+func (c *testPeerClient) Status(context.Context) (*ipnstate.Status, error) {
+	return c.status, c.statusErr
+}
+func (c *testPeerClient) Ping(_ context.Context, addr netip.Addr, kind tailcfg.PingType) (*ipnstate.PingResult, error) {
+	c.calls++
+	if c.onPing != nil {
+		c.onPing()
+	}
+	if kind != tailcfg.PingDisco || addr.String() != c.result.IP {
+		return nil, errPeerUnavailable
+	}
+	return &c.result, c.pingErr
+}
+
+func TestTailscaleDeviceBoundedActivity(t *testing.T) {
+	peer := testPeer("nas.example.", true, "100.64.0.6", "fd7a:115c:a1e0::2")
+	peer.ID = "stable-a"
+	peer.LastHandshake = time.UnixMilli(123456)
+	peer.PeerRelay = "192.0.2.10:31000:vni:2"
+	primary := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")})
+	peer.PrimaryRoutes = &primary
+	status := &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}}
+	session := new(tailscaleSession)
+	old := time.Now()
+	device := session.statusFrom(status, old).Peers[0]
+	require.NotEmpty(t, device.Ticket)
+	require.Equal(t, int64(123456), device.LastHandshake)
+	require.True(t, device.PeerRelay)
+	require.False(t, device.Direct)
+	require.Equal(t, []string{"198.51.100.0/24"}, device.PrimaryRoutes)
+	data, err := json.Marshal(device)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "stable-a")
+	require.NotContains(t, string(data), "192.0.2.10")
+	index := session.peers.Load()
+	index.connected(netip.MustParseAddr("198.51.100.2"))
+	require.Zero(t, session.statusFrom(status, time.Now()).Peers[0].LastTCP)
+	index.connected(peer.TailscaleIPs[1])
+	require.Positive(t, session.statusFrom(status, time.Now()).Peers[0].LastTCP)
+	peer.ID = "stable-b"
+	replacement := session.statusFrom(status, time.Now()).Peers[0]
+	require.NotEqual(t, device.Ticket, replacement.Ticket)
+	index.connected(peer.TailscaleIPs[0])
+	require.Zero(t, session.statusFrom(status, time.Now()).Peers[0].LastTCP)
+	session.trackPeers(&ipnstate.Status{}, old)
+	require.Len(t, session.peers.Load().byIP, 2)
+	session.trackPeers(&ipnstate.Status{}, time.Now())
+	require.Empty(t, session.peers.Load().byIP)
+}
+
+func TestTailscalePingTimeout(t *testing.T) {
+	const addr = "100.64.0.6"
+	peer := testPeer("device.test.", true, addr)
+	peer.ID = "peer"
+	client := &testPeerClient{
+		status: &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}},
+		result: ipnstate.PingResult{IP: addr, NodeIP: addr, LatencySeconds: 0.012},
+	}
+	session := new(tailscaleSession)
+	ticket := session.statusFrom(client.status, time.Now()).Peers[0].Ticket
+	ctx := context.Background()
+	client.statusErr = context.DeadlineExceeded
+	_, err := session.pingDevice(ctx, client, ticket)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, client.calls)
+	client.statusErr = nil
+	client.pingErr = context.DeadlineExceeded
+	ping, err := session.pingDevice(ctx, client, ticket)
+	require.NoError(t, err)
+	require.True(t, ping.TimedOut)
+	client.pingErr = nil
+	client.onPing = func() { client.statusErr = context.DeadlineExceeded }
+	_, err = session.pingDevice(ctx, client, ticket)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 2, client.calls)
+}
+
+func TestTailscalePingDevice(t *testing.T) {
+	const addr = "100.64.0.6"
+	peer := testPeer("nas.example.", true, addr)
+	peer.ID = "stable-a"
+	client := &testPeerClient{status: &ipnstate.Status{BackendState: "Running", Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): peer}}}
+	ctx := context.Background()
+	session := new(tailscaleSession)
+	ticket := session.statusFrom(client.status, time.Now()).Peers[0].Ticket
+	for _, input := range []string{"", addr, "nas.example.", "stable-a", new(tailscaleSession).statusFrom(client.status, time.Now()).Peers[0].Ticket} {
+		_, err := session.pingDevice(ctx, client, input)
+		require.ErrorIs(t, err, errPeerUnavailable)
+	}
+	peer.Expired = true
+	_, err := session.pingDevice(ctx, client, ticket)
+	require.ErrorIs(t, err, errPeerUnavailable)
+	require.Zero(t, client.calls)
+	peer.Expired = false
+	for path, sample := range map[string]ipnstate.PingResult{
+		"direct":  {Endpoint: "192.0.2.10:41000"},
+		"peer":    {PeerRelay: "192.0.2.10:31000:vni:2"},
+		"derp":    {DERPRegionID: 1, DERPRegionCode: "test"},
+		"unknown": {},
+	} {
+		sample.IP = addr
+		sample.NodeIP = addr
+		sample.LatencySeconds = 0.0125
+		client.result = sample
+		result, err := session.pingDevice(ctx, client, ticket)
+		require.NoError(t, err)
+		require.Equal(t, path, result.Path)
+		require.InDelta(t, 12.5, result.Millis, 0.001)
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		require.NotContains(t, string(encoded), "192.0.2.10")
+	}
+	client.result.NodeIP = "100.64.0.8"
+	_, err = session.pingDevice(ctx, client, ticket)
+	require.ErrorIs(t, err, errPeerUnavailable)
+	client.result.NodeIP = addr
+	client.onPing = func() { peer.ID = "replacement" }
+	_, err = session.pingDevice(ctx, client, ticket)
+	require.ErrorIs(t, err, errPeerUnavailable)
+	require.Equal(t, 6, client.calls)
 }
 
 func TestTailscaleSharedSessionKeepsNewestOwner(t *testing.T) {

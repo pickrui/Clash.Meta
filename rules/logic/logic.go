@@ -183,7 +183,7 @@ func matchSubRules(metadata *C.Metadata, name string, subRules map[string][]C.Ru
 				m, a = matchSubRules(metadata, rule.Adapter(), subRules, helper)
 			}
 			if m && (a == "PASS-RULE" || (helper.CheckPassRule != nil && helper.CheckPassRule(a))) {
-				continue 
+				continue
 			}
 			return m, a
 		}
@@ -221,6 +221,9 @@ func (logic *Logic) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool,
 		return false, ""
 	}
 }
+
+// Conditions exposes the immutable operands for read-only diagnostics.
+func (logic *Logic) Conditions() []C.Rule { return logic.rules }
 
 func (logic *Logic) Adapter() string {
 	return logic.adapter

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -80,6 +81,39 @@ func newAnsweringResolver(address string) *Resolver {
 	return &Resolver{
 		main:  []dnsClient{&answeringClient{address: address, ip: "198.51.100.7"}},
 		cache: Config{}.newCache(),
+	}
+}
+
+func TestDiagnosticRefreshHasPrivateInitiator(t *testing.T) {
+	records := recordQueries(t)
+	r := newAnsweringResolver("udp://192.0.2.1:53")
+	defer r.CloseQueries()
+	question := dnsQuestion("refresh-lookup.test")
+	answer, _ := r.main[0].ExchangeContext(context.Background(), question)
+	r.cache.SetWithExpire(question.Question[0].String(), answer, time.Now().Add(-time.Minute))
+	source := resolver.InitiatorLookupPrefix + "test"
+	if _, err := r.ExchangeContext(resolver.WithInitiator(context.Background(), source), question); err != nil {
+		t.Fatal(err)
+	}
+	got := waitForRecords(t, records, 2)
+	if !got[0].Cached || got[1].Cached || got[0].Initiator != source || got[1].Initiator != source {
+		t.Fatal(got)
+	}
+}
+
+func TestDiagnosticEndpointOnlyDisplaysHost(t *testing.T) {
+	c := newDoHClient("https://user:pass@dns.example:8443/private-path?token=value", nil, false, nil, nil, "").(*dnsOverHTTPS)
+	defer c.Close()
+	if c.Address() != "https://dns.example:8443" || c.url.Path != "/private-path" || c.url.RawQuery != "token=value" {
+		t.Fatal("unsafe display or modified request")
+	}
+	private := errors.New("private-path")
+	wrapped := dohTransportError{private}
+	if strings.Contains(wrapped.Error(), "private-path") || !errors.Is(wrapped, private) {
+		t.Fatal("unsafe error")
+	}
+	if !c.shouldRetry(dohTransportError{context.DeadlineExceeded}) {
+		t.Fatal("retry semantics changed")
 	}
 }
 

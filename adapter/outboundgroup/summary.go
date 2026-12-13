@@ -17,7 +17,19 @@ func Summary(proxy C.ProxyAdapter) map[string]any {
 	}
 	switch p := proxy.(type) {
 	case *Selector:
-		data["now"] = p.Now()
+		proxies := p.GetProxies(false)
+		overlay := p.Scene()
+		base := p.baseProxy(proxies).Name()
+		data["now"] = base
+		if overlay != "" {
+			data["sceneBase"] = base
+			for _, member := range proxies {
+				if member.Name() == overlay {
+					data["now"] = overlay
+					break
+				}
+			}
+		}
 		if p.testUrl != C.DefaultTestURL {
 			data["testUrl"] = p.testUrl
 		}
@@ -29,6 +41,9 @@ func Summary(proxy C.ProxyAdapter) map[string]any {
 		data["testUrl"] = p.testUrl
 	default:
 		return nil
+	}
+	if avoid := Avoided(proxy); len(avoid) > 0 {
+		data["avoided"] = avoid
 	}
 	return data
 }

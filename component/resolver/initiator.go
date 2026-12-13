@@ -3,11 +3,12 @@ package resolver
 import "context"
 
 const (
-	InitiatorApp    = "app"
-	InitiatorRule   = "rule"
-	InitiatorDirect = "direct"
-	InitiatorProxy  = "proxy"
-	InitiatorOther  = "other"
+	InitiatorLookupPrefix = "local-lookup:"
+	InitiatorApp          = "app"
+	InitiatorRule         = "rule"
+	InitiatorDirect       = "direct"
+	InitiatorProxy        = "proxy"
+	InitiatorOther        = "other"
 )
 
 type initiatorKey struct{}

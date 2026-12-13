@@ -220,7 +220,7 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		if expireTime.Before(now) {
 			setMsgTTL(msg, uint32(1)) // Continue fetch
 			if r.cacheCeiling == 0 {
-				r.refresh(m)
+				r.refresh(m, resolver.InitiatorFrom(ctx))
 			}
 		} else {
 			// updating TTL by subtracting common delta time from each DNS record

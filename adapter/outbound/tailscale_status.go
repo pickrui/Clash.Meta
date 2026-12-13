@@ -26,13 +26,27 @@ type TailscaleStatus struct {
 	Error          string            `json:"error,omitempty"`
 	Tailnet        string            `json:"tailnet,omitempty"`
 	MagicDNSSuffix string            `json:"magicDnsSuffix,omitempty"`
+	AcceptRoutes   bool              `json:"acceptRoutes,omitempty"`
 	KeyExpired     bool              `json:"keyExpired,omitempty"`
 	Health         []string          `json:"health,omitempty"`
 	Self           *TailscaleDevice  `json:"self,omitempty"`
 	Peers          []TailscaleDevice `json:"peers"`
 }
 
+type TailscalePing struct {
+	Millis   float64 `json:"millis,omitempty"`
+	Path     string  `json:"path,omitempty"`
+	Region   string  `json:"region,omitempty"`
+	TimedOut bool    `json:"timedOut,omitempty"`
+}
+
 type TailscaleDevice struct {
+	Ticket         string   `json:"ticket,omitempty"`
+	LastTCP        int64    `json:"lastTcp,omitempty"`
+	LastHandshake  int64    `json:"lastHandshake,omitempty"`
+	PrimaryRoutes  []string `json:"primaryRoutes,omitempty"`
+	PeerRelay      bool     `json:"peerRelay,omitempty"`
+	Expired        bool     `json:"expired,omitempty"`
 	Name           string   `json:"name"`
 	HostName       string   `json:"hostName,omitempty"`
 	OS             string   `json:"os,omitempty"`

@@ -90,7 +90,14 @@ func TestURLTestToleranceIncludesFirstMember(t *testing.T) {
 			require.Same(t, first, group.fast(false))
 			group.ForceSet("")
 			require.Same(t, first, group.fast(false))
+			choice, ok := InspectChoice(group, group.Proxies())
+			require.True(t, ok)
+			require.True(t, choice.Retained)
+			require.Equal(t, delays[1], choice.Minimum)
+			require.Equal(t, delays[0], choice.Delay)
 			other.delay.Store(uint32(delays[0] - 21))
+			unchanged, _ := InspectChoice(group, group.Proxies())
+			require.Equal(t, choice.LatencyChoice, unchanged.LatencyChoice)
 			group.ResetSelection()
 			require.Same(t, other, group.fast(false))
 		})
@@ -351,6 +358,27 @@ func TestGroupSelectionConcurrentReadersAndWriters(t *testing.T) {
 		if fixed, ok := Summary(group)["fixed"]; ok {
 			require.Equal(t, "second", fixed)
 		}
+	}
+}
+
+func TestInspectChoiceReportsTheActualPinNotAMatchingName(t *testing.T) {
+	node := newEfficiencyProxy("first", false, 0)
+	group, pd := efficiencyGroup(t, 0, node)
+	fallback, err := NewFallback(GroupCommonOption{Name: "test"}, FallbackOption{}, node, []P.ProxyProvider{pd})
+	require.NoError(t, err)
+	for _, alive := range []bool{false, true} {
+		node.alive.Store(alive)
+		group.ForceSet("first")
+		fallback.ForceSet("first")
+		require.Same(t, node, group.fast(false))
+		for _, p := range []ProxyGroup{group, fallback} {
+			data, ok := InspectChoice(p, p.Proxies())
+			require.True(t, ok)
+			require.Same(t, node, data.Selected)
+			require.Equal(t, "first", data.Fixed)
+			require.Equal(t, alive, data.Pinned)
+		}
+		require.Equal(t, "first", fallback.selected.Load())
 	}
 }
 

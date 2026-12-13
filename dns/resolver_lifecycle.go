@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"strings"
 
 	"github.com/metacubex/mihomo/component/resolver"
 
@@ -33,7 +34,7 @@ func (rs Resolvers) CloseQueries() {
 	rs.DirectResolver.CloseQueries()
 }
 
-func (r *Resolver) refresh(m *D.Msg) {
+func (r *Resolver) refresh(m *D.Msg, source string) {
 	parent := r.queryContext()
 	q := m.Question[0]
 	r.refreshMu.Lock()
@@ -47,6 +48,9 @@ func (r *Resolver) refresh(m *D.Msg) {
 	r.refreshing[q] = struct{}{}
 	r.refreshMu.Unlock()
 	m = m.Copy()
+	if strings.HasPrefix(source, resolver.InitiatorLookupPrefix) {
+		parent = resolver.WithInitiator(parent, source)
+	}
 	go func() {
 		defer func() {
 			r.refreshMu.Lock()

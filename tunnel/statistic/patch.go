@@ -2,6 +2,49 @@ package statistic
 
 import "time"
 
+type UsageMeter interface {
+	Count(upload bool, size int64)
+}
+
+var NewUsageMeter func(info *TrackerInfo, direct bool) UsageMeter
+
+func (m *Manager) ResetWithUsage(reset func()) {
+	m.usageMu.Lock()
+	defer m.usageMu.Unlock()
+	reset()
+	m.ResetStatistic()
+}
+
+func (t *TrackerInfo) startUsage(m *Manager, direct bool, up, down int64) {
+	m.usageMu.RLock()
+	defer m.usageMu.RUnlock()
+	if NewUsageMeter != nil {
+		t.meter = NewUsageMeter(t, direct)
+	}
+	t.record(m, direct, true, up)
+	t.record(m, direct, false, down)
+}
+
+func (t *TrackerInfo) countUsage(m *Manager, direct, upload bool, size int64) {
+	m.usageMu.RLock()
+	t.record(m, direct, upload, size)
+	m.usageMu.RUnlock()
+}
+
+func (t *TrackerInfo) record(m *Manager, direct, upload bool, size int64) {
+	if size <= 0 {
+		return
+	}
+	if upload {
+		m.PushUploaded(direct, size)
+	} else {
+		m.PushDownloaded(direct, size)
+	}
+	if t.meter != nil {
+		t.meter.Count(upload, size)
+	}
+}
+
 type RequestNotify func(c Tracker)
 
 var DefaultRequestNotify RequestNotify

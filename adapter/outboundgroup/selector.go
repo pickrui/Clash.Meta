@@ -18,6 +18,7 @@ type Selector struct {
 	*GroupBase
 	disableUDP bool
 	selected   atomic.TypedValue[string]
+	scene      atomic.TypedValue[string]
 	testUrl    string
 }
 
@@ -84,7 +85,7 @@ func (s *Selector) Now() string {
 func (s *Selector) Set(name string) error {
 	for _, proxy := range s.GetProxies(false) {
 		if proxy.Name() == name {
-			s.selected.Store(name)
+			s.ForceSet(name)
 			return nil
 		}
 	}
@@ -94,7 +95,16 @@ func (s *Selector) Set(name string) error {
 
 func (s *Selector) ForceSet(name string) {
 	s.selected.Store(name)
+	s.scene.Store("")
 }
+
+func (s *Selector) Scene() string { return s.scene.Load() }
+
+func (s *Selector) UseScene(name string) { s.scene.Store(name) }
+
+func (s *Selector) BaseNow() string { return s.baseProxy(s.GetProxies(false)).Name() }
+
+func (s *Selector) NormalizeBase() { s.selected.Store(s.BaseNow()) }
 
 // Unwrap implements C.ProxyAdapter
 func (s *Selector) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
@@ -103,6 +113,17 @@ func (s *Selector) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 
 func (s *Selector) selectedProxy(touch bool) C.Proxy {
 	proxies := s.GetProxies(touch)
+	if override := s.Scene(); override != "" {
+		for _, proxy := range proxies {
+			if proxy.Name() == override {
+				return proxy
+			}
+		}
+	}
+	return s.baseProxy(proxies)
+}
+
+func (s *Selector) baseProxy(proxies []C.Proxy) C.Proxy {
 	selected := s.selected.Load()
 	for _, proxy := range proxies {
 		if proxy.Name() == selected {

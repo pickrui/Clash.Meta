@@ -2,6 +2,7 @@ package provider
 
 import (
 	"net/netip"
+	"time"
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -14,6 +15,52 @@ type RuleSet struct {
 	adapter          string
 	isSrc            bool
 	noResolveIP      bool
+}
+
+func (rs *RuleSet) IsSourceIP() bool { return rs.isSrc }
+
+// InspectClassical keeps the compiled indexes and evaluates ordinary entries
+// through the caller so that missing metadata is not treated as a negative.
+func (rs *RuleSet) InspectClassical(provider P.RuleProvider, m C.Metadata, swapped bool, deadline time.Time, check func(C.Rule, *C.Metadata, bool) (bool, bool)) (matched, known bool) {
+	strategy, ok := provider.Strategy().(*classicalStrategy)
+	if !ok || strategy == nil {
+		return false, false
+	}
+	if rs.isSrc {
+		m.SwapSrcDst()
+	}
+	known = true
+	for _, item := range strategy.rules {
+		if time.Now().After(deadline) {
+			return false, false
+		}
+		switch r := item.(type) {
+		case C.Rule:
+			hit, sure := check(r, &m, rs.isSrc || rs.noResolveIP)
+			if !sure {
+				known = false
+				continue
+			}
+			if hit {
+				return true, true
+			}
+		case *classicalIPRun:
+			if (r.source && !m.SrcIP.IsValid()) || (!r.source && swapped && !m.DstIP.IsValid()) {
+				known = false
+				continue
+			}
+			if hit, _ := r.Match(&m, C.RuleMatchHelper{}); hit {
+				return true, true
+			}
+		case *classicalDomainRun:
+			if hit, _ := r.Match(&m, C.RuleMatchHelper{}); hit {
+				return true, true
+			}
+		default:
+			known = false
+		}
+	}
+	return false, known
 }
 
 func (rs *RuleSet) RuleType() C.RuleType {

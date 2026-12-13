@@ -31,6 +31,7 @@ type URLTest struct {
 	tolerance      uint16
 	disableUDP     bool
 	fastNode       C.Proxy
+	decision       LatencyChoice
 	fastSingle     *singledo.Single[C.Proxy]
 	fastMu         sync.Mutex
 }
@@ -50,6 +51,7 @@ func (u *URLTest) Set(name string) error {
 	if p == nil {
 		return errors.New("proxy not exist")
 	}
+	u.avoid.update(name, 0)
 	u.ForceSet(name)
 	return nil
 }
@@ -120,13 +122,16 @@ func (u *URLTest) healthCheck() {
 }
 
 func (u *URLTest) fast(touch bool) C.Proxy {
+	if active := u.avoid.live(u.ResetSelection); len(active) > 0 {
+		u.fastSingle.Forget(func(proxy C.Proxy) bool { return active[proxy.Name()] != 0 || !proxy.AliveForTestUrl(u.testUrl) })
+	}
 	u.fastSingle.ForgetAfter(unmeasuredPickHold, func(pick C.Proxy) bool {
 		return pick.LastDelayForTestUrl(u.testUrl) == math.MaxUint16
 	})
 	elm, _, shared := u.fastSingle.Do(func() (C.Proxy, error) {
 		u.fastMu.Lock()
 		defer u.fastMu.Unlock()
-		proxies := u.GetProxies(touch)
+		proxies := u.avoid.candidates(u.GetProxies(touch), u.testUrl)
 		if selected := u.selected.Load(); selected != "" {
 			for _, proxy := range proxies {
 				if !proxy.AliveForTestUrl(u.testUrl) {
@@ -134,6 +139,7 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 				}
 				if proxy.Name() == selected {
 					u.fastNode = proxy
+					u.decision = LatencyChoice{Pinned: true}
 					return proxy, nil
 				}
 			}
@@ -156,13 +162,22 @@ func (u *URLTest) fast(touch bool) C.Proxy {
 				minDelay = delay
 			}
 		}
+		u.decision = LatencyChoice{}
 		if fast == nil {
 			fast = current
 			if fast == nil {
 				fast = proxies[0]
 			}
-		} else if current != nil && current.AliveForTestUrl(u.testUrl) && uint32(current.LastDelayForTestUrl(u.testUrl)) <= uint32(minDelay)+uint32(u.tolerance) {
-			fast = current
+		} else {
+			u.decision.Delay, u.decision.Minimum = minDelay, minDelay
+			if current != nil && current.AliveForTestUrl(u.testUrl) {
+				delay := current.LastDelayForTestUrl(u.testUrl)
+				if uint32(delay) <= uint32(minDelay)+uint32(u.tolerance) {
+					fast = current
+					u.decision.Delay = delay
+					u.decision.Retained = delay > minDelay && delay != math.MaxUint16
+				}
+			}
 		}
 		u.fastNode = fast
 		return fast, nil

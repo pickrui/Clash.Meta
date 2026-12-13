@@ -224,6 +224,15 @@ func TestTailscaleFixtureInteractiveLogin(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, latency, time.Duration(0))
 
+	ticket := status.Peers[0].Ticket
+	require.NotEmpty(t, ticket)
+	ping, err := tailscale.PingDevice(ctx, ticket)
+	require.NoError(t, err)
+	require.Positive(t, ping.Millis)
+	require.Contains(t, []string{"direct", "peer", "derp"}, ping.Path)
+	status, err = tailscale.Status(ctx)
+	require.NoError(t, err)
+	require.Positive(t, status.Peers[0].LastTCP)
 	// A re-parsed outbound with the same options shares the running session.
 	reparsed := newFixtureTailscale(t, fixture, "Home", "tailscale-networks/interactive")
 	require.NoError(t, tailscale.Close())
@@ -247,7 +256,13 @@ func TestTailscaleFixtureInteractiveLogin(t *testing.T) {
 	restarted.Warm()
 	status = waitTailscaleStatus(t, ctx, restarted, runningWithPeer)
 	require.Equal(t, selfAddress, status.Self.Addresses[0])
+	_, err = restarted.PingDevice(ctx, ticket)
+	require.ErrorIs(t, err, errPeerUnavailable)
+	restarted.currentSession().peers.Store(nil)
 	requireTCPEcho(t, ctx, restarted, &C.Metadata{NetWork: C.TCP, DstIP: peer, DstPort: 8080})
+	status, err = restarted.Status(ctx)
+	require.NoError(t, err)
+	require.Positive(t, status.Peers[0].LastTCP, "first dial before the route watcher publishes")
 
 	// Logging out resets tsnet to the default control server; the next login
 	// must still go to the configured one.

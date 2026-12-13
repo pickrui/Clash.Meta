@@ -28,6 +28,8 @@ type LoadBalance struct {
 	*GroupBase
 	disableUDP     bool
 	strategyFn     strategyFn
+	strategy       string
+	roundRobin     bool
 	testUrl        string
 	expectedStatus string
 }
@@ -253,7 +255,28 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
 // Unwrap implements C.ProxyAdapter
 func (lb *LoadBalance) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	proxies := lb.GetProxies(touch)
-	return lb.strategyFn(proxies, metadata, touch)
+	if lb.roundRobin {
+		return lb.strategyFn(lb.avoid.candidates(proxies, lb.testUrl), metadata, touch)
+	}
+	pick := lb.strategyFn(proxies, metadata, touch)
+	avoid := lb.avoid.live(nil)
+	if len(avoid) == 0 || avoid[pick.Name()] == 0 {
+		return pick
+	}
+	// Filtering the input would remap unrelated sticky sessions.
+	for index, member := range proxies {
+		if member.Name() != pick.Name() {
+			continue
+		}
+		for offset := 1; offset < len(proxies); offset++ {
+			alt := proxies[(index+offset)%len(proxies)]
+			if avoid[alt.Name()] == 0 && alt.AliveForTestUrl(lb.testUrl) {
+				return alt
+			}
+		}
+		break
+	}
+	return pick
 }
 
 // MarshalJSON implements C.ProxyAdapter
@@ -322,6 +345,8 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
 			UsePosition:    option.UsePosition,
 		}),
 		strategyFn:     strategyFn,
+		strategy:       loadBalanceOption.Strategy,
+		roundRobin:     loadBalanceOption.Strategy == "round-robin",
 		disableUDP:     option.DisableUDP,
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,

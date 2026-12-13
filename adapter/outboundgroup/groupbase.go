@@ -21,6 +21,7 @@ import (
 
 type GroupBase struct {
 	*outbound.Base
+	avoid             avoidance
 	dialerTestURL     string
 	dialerProxy       string
 	dialerProviders   []*provider.DialerProvider

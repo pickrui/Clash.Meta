@@ -23,6 +23,7 @@ func init() {
 }
 
 type Manager struct {
+	usageMu            sync.RWMutex
 	connections        xsync.Map[string, Tracker]
 	uploadTotal        atomic.Int64
 	downloadTotal      atomic.Int64

@@ -615,8 +615,12 @@ func handleTCPConn(connCtx C.ConnContext) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
+	var path *icontext.DialPath
+	if DefaultGroupDialNotify != nil {
+		path = icontext.NewDialPath(proxy, dialMetadata)
+	}
 	remoteConn, err := retry(ctx, func(ctx context.Context) (remoteConn C.Conn, err error) {
-		remoteConn, err = proxy.DialContext(ctx, dialMetadata)
+		remoteConn, err = proxy.DialContext(path.Attempt(ctx), dialMetadata)
 		if err != nil {
 			return
 		}
@@ -634,9 +638,11 @@ func handleTCPConn(connCtx C.ConnContext) {
 					remoteConn = nil
 				}
 			}()
+			waiting := time.Now()
 			peekMutex.Lock()
 			defer peekMutex.Unlock()
 			peekBytes, _ = conn.Peek(conn.Buffered())
+			path.ExcludeLocalWait(time.Since(waiting))
 			_, err = remoteConn.Write(peekBytes)
 			if err != nil {
 				return
@@ -649,8 +655,9 @@ func handleTCPConn(connCtx C.ConnContext) {
 	}, func(err error) {
 		logMetadataErr(metadata, rule, proxy, err)
 	})
+	actual := path.Finish(metadata, remoteConn, err, DefaultGroupDialNotify)
 	if err != nil {
-		notifyDialFailure(metadata, rule, proxy, err)
+		notifyDialFailure(metadata, rule, proxy, err, actual...)
 		return
 	}
 	logMetadata(metadata, rule, remoteConn)

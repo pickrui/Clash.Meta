@@ -107,7 +107,12 @@ func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 }
 
 func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
-	proxies := f.GetProxies(touch)
+	member, _, _ := f.pick(f.GetProxies(touch), true)
+	return member
+}
+
+func (f *Fallback) pick(members []C.Proxy, clearFailed bool) (C.Proxy, string, bool) {
+	proxies := f.avoid.candidates(members, f.testUrl)
 	f.selectionMu.Lock()
 	selected, generation := f.selected.Load(), f.selectionGeneration
 	f.selectionMu.Unlock()
@@ -115,7 +120,10 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 		for _, proxy := range proxies {
 			if proxy.Name() == selected {
 				if proxy.AliveForTestUrl(f.testUrl) {
-					return proxy
+					return proxy, selected, true
+				}
+				if !clearFailed {
+					break
 				}
 				f.selectionMu.Lock()
 				if generation == f.selectionGeneration {
@@ -128,11 +136,11 @@ func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 	}
 	for _, proxy := range proxies {
 		if proxy.AliveForTestUrl(f.testUrl) {
-			return proxy
+			return proxy, selected, false
 		}
 	}
 
-	return proxies[0]
+	return proxies[0], selected, false
 }
 
 func (f *Fallback) Set(name string) error {
@@ -160,6 +168,7 @@ func (f *Fallback) Set(name string) error {
 	}
 	f.selectionMu.Lock()
 	if generation == f.selectionGeneration {
+		f.avoid.update(name, 0)
 		f.selected.Store(name)
 	}
 	f.selectionMu.Unlock()

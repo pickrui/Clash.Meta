@@ -5,6 +5,7 @@ import (
 
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
+	icontext "github.com/metacubex/mihomo/context"
 	"github.com/metacubex/mihomo/tunnel/statistic"
 )
 
@@ -95,6 +96,14 @@ func invalidateAllProxies() {
 	allProxiesVersions = nil
 }
 
+// InspectRules keeps rule-set lookups on the same configuration as the rule list.
+// Like matchRules, its callback must not acquire the configuration lock again.
+func InspectRules(visit func([]C.Rule, map[string]C.Proxy, map[string]P.RuleProvider)) {
+	configMux.RLock()
+	defer configMux.RUnlock()
+	visit(rules, proxies, ruleProviders)
+}
+
 func ProxiesSnapshot() map[string]C.Proxy {
 	configMux.RLock()
 	defer configMux.RUnlock()
@@ -122,12 +131,13 @@ var ModeChangeHook func(TunnelMode)
 
 // DialFailureNotify hears of a connection the tunnel gave up dialing, after
 // its last retry. The connection never reaches the statistic Manager.
-type DialFailureNotify func(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err error)
+type DialFailureNotify func(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err error, actual ...C.Proxy)
 
 var DefaultDialFailureNotify DialFailureNotify
+var DefaultGroupDialNotify icontext.DialObserver
 
-func notifyDialFailure(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err error) {
+func notifyDialFailure(metadata *C.Metadata, rule C.Rule, proxy C.Proxy, err error, actual ...C.Proxy) {
 	if DefaultDialFailureNotify != nil {
-		DefaultDialFailureNotify(metadata, rule, proxy, err)
+		DefaultDialFailureNotify(metadata, rule, proxy, err, actual...)
 	}
 }

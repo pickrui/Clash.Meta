@@ -15,6 +15,7 @@ import (
 	"github.com/metacubex/mihomo/common/utils"
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
+	icontext "github.com/metacubex/mihomo/context"
 	"github.com/metacubex/mihomo/log"
 
 	"github.com/metacubex/http"
@@ -79,6 +80,9 @@ func (p *Proxy) AliveForTestUrl(url string) bool {
 
 // DialContext implements C.ProxyAdapter
 func (p *Proxy) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	if path, ok := ctx.(*icontext.DialPath); ok {
+		ctx = path.Visit(metadata, p)
+	}
 	conn, err := p.ProxyAdapter.DialContext(ctx, metadata)
 	return conn, err
 }
