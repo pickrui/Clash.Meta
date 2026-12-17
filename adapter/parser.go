@@ -81,6 +81,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 		if err != nil {
 			break
 		}
+		snellOption.DisablePreconnect = opt.disablePreconnect
 		_, snellOption.IdentityConfigured = mapping["identity"]
 		proxy, err = outbound.NewSnell(*snellOption)
 	case "trojan":
@@ -293,9 +294,10 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
 }
 
 type proxyOption struct {
-	DialerForAPI C.Dialer
-	TunnelForAPI C.Tunnel
-	ProviderName string
+	DialerForAPI      C.Dialer
+	TunnelForAPI      C.Tunnel
+	ProviderName      string
+	disablePreconnect bool
 }
 
 func applyProxyOptions(options ...ProxyOption) proxyOption {
@@ -307,6 +309,12 @@ func applyProxyOptions(options ...ProxyOption) proxyOption {
 }
 
 type ProxyOption func(opt *proxyOption)
+
+func WithPreconnect(enabled bool) ProxyOption {
+	return func(opt *proxyOption) {
+		opt.disablePreconnect = !enabled
+	}
+}
 
 func WithDialerForAPI(dialer C.Dialer) ProxyOption {
 	return func(opt *proxyOption) {

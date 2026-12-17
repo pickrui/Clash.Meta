@@ -41,6 +41,8 @@ type TailscalePing struct {
 }
 
 type TailscaleDevice struct {
+	Rx             int64    `json:"rx,omitempty"`
+	Tx             int64    `json:"tx,omitempty"`
 	Ticket         string   `json:"ticket,omitempty"`
 	LastTCP        int64    `json:"lastTcp,omitempty"`
 	LastHandshake  int64    `json:"lastHandshake,omitempty"`

@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build !js && !wasm
+//go:build !js && !wasm && with_controller_profiler
 
 package tsweb
 
@@ -9,6 +9,8 @@ import (
 	"github.com/metacubex/http"
 	"github.com/metacubex/http/pprof"
 )
+
+const profilingEnabled = true
 
 func addProfilingHandlers(d *DebugHandler) {
 	// pprof.Index serves everything that runtime/pprof.Lookup finds:

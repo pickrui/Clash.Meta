@@ -12,7 +12,7 @@ import (
 func init() {
 	statistic.IsDirect = func(name string) bool {
 		proxy, ok := AllProxies()[name]
-		return ok && proxy.Type() == C.Direct
+		return ok && (proxy.Type() == C.Direct || proxy.Type() == C.Compatible)
 	}
 }
 

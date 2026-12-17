@@ -25,7 +25,6 @@ import (
 
 	"github.com/metacubex/chi"
 	"github.com/metacubex/chi/cors"
-	"github.com/metacubex/chi/middleware"
 	"github.com/metacubex/chi/render"
 	"github.com/metacubex/http"
 	"github.com/metacubex/tls"
@@ -125,20 +124,17 @@ func SetUIPath(path string) {
 func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
 	r := chi.NewRouter()
 	cors.Apply(r)
-	if isDebug {
-		r.Mount("/debug", func() http.Handler {
-			r := chi.NewRouter()
-			r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
-				debug.FreeOSMemory()
-			})
-			handler := middleware.Profiler
-			r.Mount("/", handler())
-			return r
-		}())
-	}
 	r.Group(func(r chi.Router) {
 		if secret != "" {
 			r.Use(authentication(secret))
+		}
+		if isDebug {
+			r.Route("/debug", func(r chi.Router) {
+				r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
+					debug.FreeOSMemory()
+				})
+				mountControllerProfiler(r)
+			})
 		}
 		r.Get("/", hello)
 		r.Get("/logs", getLogs)

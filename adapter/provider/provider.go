@@ -367,7 +367,25 @@ func (cp *CompatibleProvider) Close() error {
 	return cp.compatibleProvider.Close()
 }
 
+// A non-nil fallback builds an offline graph. Returning nil keeps the parse error.
+type ProxyFallback func(mapping map[string]any, providerName string) C.Proxy
+
+func ParseProxyWithFallback(mapping map[string]any, tunnel C.Tunnel, pdName string, fallback ProxyFallback) (C.Proxy, error) {
+	proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(tunnel),
+		adapter.WithProviderName(pdName), adapter.WithPreconnect(fallback == nil))
+	if err != nil && fallback != nil {
+		if described := fallback(mapping, pdName); described != nil {
+			return described, nil
+		}
+	}
+	return proxy, err
+}
+
 func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string) (resource.Parser[[]C.Proxy], error) {
+	return newProxiesParser(pdName, tunnel, filter, excludeFilter, excludeType, dialerProxy, override, ageSecretKey, nil)
+}
+
+func newProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilter string, excludeType string, dialerProxy string, override overrideSchema, ageSecretKey string, fallback ProxyFallback) (resource.Parser[[]C.Proxy], error) {
 	for _, rename := range override.ProxyName {
 		if rename.Pattern == nil || rename.Pattern.Regexp == nil {
 			return nil, errors.New("proxy name replacement requires a pattern")
@@ -494,7 +512,7 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
 				}
 
-				proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(tunnel), adapter.WithProviderName(pdName))
+				proxy, err := ParseProxyWithFallback(mapping, tunnel, pdName, fallback)
 				if err != nil {
 					return nil, fmt.Errorf("proxy %d error: %w", idx, err)
 				}

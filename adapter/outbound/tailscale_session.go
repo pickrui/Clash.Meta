@@ -620,6 +620,7 @@ func (s *tailscaleSession) statusFrom(status *ipnstate.Status, observed time.Tim
 
 func tailscaleDeviceFrom(peer *ipnstate.PeerStatus) TailscaleDevice {
 	device := TailscaleDevice{
+		Rx: peer.RxBytes, Tx: peer.TxBytes,
 		Expired:        peer.Expired,
 		PeerRelay:      peer.PeerRelay != "",
 		Name:           tailnet.NormalizeName(peer.DNSName),
@@ -656,6 +657,10 @@ func tailscaleAddresses(addrs []netip.Addr) []string {
 // tailscaleSessionKey covers every option that shapes the tsnet server, so
 // outbounds that would build different servers never share one.
 func tailscaleSessionKey(option TailscaleOption) string {
+	var hostNode string
+	if option.usesHostDialer() {
+		hostNode = option.Name
+	}
 	key, _ := json.Marshal(struct {
 		Hostname               string
 		AuthKey                string
@@ -670,6 +675,7 @@ func tailscaleSessionKey(option TailscaleOption) string {
 		RoutingMark            int
 		IPVersion              C.DNSPrefer
 		DialerProxy            string
+		HostDialerNode         string
 	}{
 		option.Hostname,
 		option.AuthKey,
@@ -684,6 +690,7 @@ func tailscaleSessionKey(option TailscaleOption) string {
 		option.RoutingMark,
 		option.IPVersion,
 		option.DialerProxy,
+		hostNode,
 	})
 	return string(key)
 }

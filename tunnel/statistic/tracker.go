@@ -12,6 +12,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/gofrs/uuid/v5"
+	"github.com/metacubex/sing/common"
 )
 
 var MetadataProcessor func(*C.Metadata)
@@ -62,6 +63,13 @@ type TrackerInfo struct {
 	ProviderChain C.Chain      `json:"providerChains"`
 	Rule          string       `json:"rule"`
 	RulePayload   string       `json:"rulePayload"`
+}
+
+func isDirectConnection(conn C.Connection) bool {
+	if leaf, ok := common.Cast[interface{ IsDirectOutbound() bool }](conn); ok {
+		return leaf.IsDirectOutbound()
+	}
+	return IsDirect(conn.Chains().Last())
 }
 
 type tcpTracker struct {
@@ -122,7 +130,9 @@ func (tt *tcpTracker) Write(b []byte) (int, error) {
 
 func (tt *tcpTracker) WriteBuffer(buffer *buf.Buffer) (err error) {
 	upload := int64(buffer.Len())
-	err = tt.Conn.WriteBuffer(buffer)
+	if err = tt.Conn.WriteBuffer(buffer); err != nil {
+		return err
+	}
 	if tt.pushToManager {
 		tt.countUsage(tt.manager, tt.direct, true, upload)
 	}
@@ -165,7 +175,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 		},
 		pushToManager: pushToManager,
-		direct:        IsDirect(conn.Chains().Last()),
+		direct:        isDirectConnection(conn),
 	}
 
 	if rule != nil {
@@ -181,6 +191,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 }
 
 type udpTracker struct {
+	discard      bool
 	C.PacketConn `json:"-"`
 	*TrackerInfo
 	manager *Manager
@@ -219,6 +230,9 @@ func (ut *udpTracker) WaitReadFrom() (data []byte, put func(), addr net.Addr, er
 
 func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
 	n, err := ut.PacketConn.WriteTo(b, addr)
+	if ut.discard {
+		return n, err
+	}
 	upload := int64(n)
 	if ut.pushToManager {
 		ut.countUsage(ut.manager, ut.direct, true, upload)
@@ -237,7 +251,13 @@ func (ut *udpTracker) Upstream() any {
 }
 
 func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *udpTracker {
+	leaf, ok := common.Cast[interface{ DiscardsPackets() bool }](conn)
+	discard := ok && leaf.DiscardsPackets()
+	if discard {
+		uploadTotal, downloadTotal, pushToManager = 0, 0, false
+	}
 	ut := &udpTracker{
+		discard:    discard,
 		PacketConn: conn,
 		manager:    manager,
 		TrackerInfo: &TrackerInfo{
@@ -251,7 +271,7 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 			DownloadTotal: atomic.NewInt64(downloadTotal),
 		},
 		pushToManager: pushToManager,
-		direct:        IsDirect(conn.Chains().Last()),
+		direct:        isDirectConnection(conn),
 	}
 
 	if rule != nil {

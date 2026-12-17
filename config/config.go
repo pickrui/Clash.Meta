@@ -622,6 +622,12 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 }
 
 func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+	return ParseRawConfigWithProxyFallback(rawCfg, nil)
+}
+
+// ParseRawConfigWithProxyFallback lets an offline consumer describe a proxy
+// that its runtime supports but this parser cannot construct.
+func ParseRawConfigWithProxyFallback(rawCfg *RawConfig, fallback provider.ProxyFallback) (*Config, error) {
 	config := &Config{}
 	log.Infoln("Start initial configuration in progress") //Segment finished in xxm
 	startTime := time.Now()
@@ -674,7 +680,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 	}
 	config.TLS = tlsCfg
 
-	proxies, providers, err := parseProxies(rawCfg)
+	proxies, providers, err := parseProxiesWithFallback(rawCfg, fallback)
 	if err != nil {
 		return nil, err
 	}
@@ -875,6 +881,10 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
 }
 
 func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
+	return parseProxiesWithFallback(cfg, nil)
+}
+
+func parseProxiesWithFallback(cfg *RawConfig, fallback provider.ProxyFallback) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
 	proxies = make(map[string]C.Proxy)
 	providersMap = make(map[string]P.ProxyProvider)
 	proxiesConfig := cfg.Proxy
@@ -897,7 +907,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 
 	// parse proxy
 	for idx, mapping := range proxiesConfig {
-		proxy, err := adapter.ParseProxy(mapping, adapter.WithTunnelForAPI(T.Tunnel))
+		proxy, err := provider.ParseProxyWithFallback(mapping, T.Tunnel, "", fallback)
 		if err != nil {
 			return nil, nil, fmt.Errorf("proxy %d: %w", idx, err)
 		}
@@ -934,7 +944,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 		}
 
-		pd, err := provider.ParseProxyProvider(name, mapping, T.Tunnel)
+		pd, err := provider.ParseProxyProviderWithFallback(name, mapping, T.Tunnel, fallback)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 		}

@@ -9,10 +9,20 @@ type UsageMeter interface {
 var NewUsageMeter func(info *TrackerInfo, direct bool) UsageMeter
 
 func (m *Manager) ResetWithUsage(reset func()) {
+	m.TryResetWithUsage(func() bool {
+		reset()
+		return true
+	})
+}
+
+func (m *Manager) TryResetWithUsage(reset func() bool) bool {
 	m.usageMu.Lock()
 	defer m.usageMu.Unlock()
-	reset()
+	if !reset() {
+		return false
+	}
 	m.ResetStatistic()
+	return true
 }
 
 func (t *TrackerInfo) startUsage(m *Manager, direct bool, up, down int64) {

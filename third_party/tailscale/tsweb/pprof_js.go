@@ -5,6 +5,8 @@
 
 package tsweb
 
+const profilingEnabled = false
+
 func addProfilingHandlers(d *DebugHandler) {
 	// No pprof in js builds, pprof doesn't work and bloats the build.
 }

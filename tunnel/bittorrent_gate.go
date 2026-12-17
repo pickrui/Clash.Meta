@@ -93,3 +93,19 @@ func downloadClientName(path string, arguments func() []string, goos string) str
 	}
 	return ""
 }
+
+// DownloadDirect returns the local client name when its traffic must bypass rules.
+func DownloadDirect(m *C.Metadata) string {
+	if !canForceProcessDirect(m, runtime.GOOS) || !downloadClients.needsLookup(m) {
+		return ""
+	}
+	info, err := process.FindProcessInfo(m.NetWork.String(), m.SrcIP, int(m.SrcPort))
+	if err != nil {
+		return ""
+	}
+	name := downloadClientName(info.Path, info.Arguments, runtime.GOOS)
+	if name != "" {
+		downloadClients.seen()
+	}
+	return name
+}

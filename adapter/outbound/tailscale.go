@@ -112,6 +112,20 @@ func init() {
 	}
 }
 
+// HostTailscaleDialer is installed by a host whose live provider table lives outside the Go tunnel.
+var HostTailscaleDialer func(node, proxy string) C.Dialer
+
+func (o *TailscaleOption) usesHostDialer() bool {
+	return o.DialerForAPI == nil && o.DialerProxy != "" && HostTailscaleDialer != nil
+}
+
+func (o *TailscaleOption) NewDialer(opts []dialer.Option) C.Dialer {
+	if o.usesHostDialer() {
+		return HostTailscaleDialer(o.Name, o.DialerProxy)
+	}
+	return o.BasicOption.NewDialer(opts)
+}
+
 func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	if option.StateDir == "" {
 		option.StateDir = "tailscale"
@@ -181,7 +195,15 @@ func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 			ExtraRootCAs: ca.GetCertPool(),
 			LookupHook: func(ctx context.Context, host string) ([]netip.Addr, error) {
 				log.Debugln("[Tailscale](%s) LookupHook: start lookup %s", option.Name, host)
-				ips, err := resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver.Load())
+				var ips []netip.Addr
+				var err error
+				if named, ok := systemDialer.(interface {
+					LookupTailnetHost(context.Context, string) ([]netip.Addr, error)
+				}); ok {
+					ips, err = named.LookupTailnetHost(ctx, host)
+				} else {
+					ips, err = resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver.Load())
+				}
 				log.Debugln("[Tailscale](%s) LookupHook: finish lookup %s, ips: %v, err: %v", option.Name, host, ips, err)
 				control.learn(host, ips)
 				return ips, err

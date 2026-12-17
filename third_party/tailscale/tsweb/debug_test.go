@@ -28,6 +28,14 @@ func TestDebugger(t *testing.T) {
 		t.Fatal("Debugger returned different debuggers for the same mux")
 	}
 
+	if !profilingEnabled {
+		req := httptest.NewRequest("GET", "/debug/pprof/", nil)
+		if _, pattern := mux.Handler(req); pattern != "/debug/" {
+			t.Fatalf("unexpected performance profile endpoint: %s", pattern)
+		}
+		return
+	}
+
 	t.Run("cpu_pprof", func(t *testing.T) {
 		if testing.Short() {
 			t.Skip("skipping second long test")

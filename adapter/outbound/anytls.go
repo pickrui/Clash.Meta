@@ -153,6 +153,16 @@ func NewAnyTLS(option AnyTLSOption) (*AnyTLS, error) {
 	if err != nil {
 		return nil, err
 	}
+	if endpoint, ok := outbound.dialer.(interface {
+		ResolveEndpointECH(context.Context, string) ([]byte, error)
+	}); ok && echConfig != nil && option.ECHOpts.Config == "" {
+		echConfig.GetEncryptedClientHelloConfigList = func(ctx context.Context, host string) ([]byte, error) {
+			if option.ECHOpts.QueryServerName != "" {
+				host = option.ECHOpts.QueryServerName
+			}
+			return endpoint.ResolveEndpointECH(ctx, host)
+		}
+	}
 	shadowTLSConfig, err := option.ShadowTLSOpts.Parse()
 	if err != nil {
 		return nil, err

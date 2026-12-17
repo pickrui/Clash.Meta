@@ -222,12 +222,20 @@ func (b *BasicOption) NewTunnel() C.Tunnel {
 	return b.TunnelForAPI
 }
 
+func isDirectOutbound(a C.ProxyAdapter) bool {
+	t := a.Type()
+	return t == C.Direct || t == C.Compatible
+}
+
 type conn struct {
 	N.ExtendedConn
 	chain       C.Chain
 	pdChain     C.Chain
 	adapterAddr string
+	direct      bool
 }
+
+func (c *conn) IsDirectOutbound() bool { return c.direct }
 
 func (c *conn) RemoteDestination() string {
 	if remoteAddr := c.RemoteAddr(); remoteAddr != nil {
@@ -290,7 +298,7 @@ func NewConn(c net.Conn, a C.ProxyAdapter) C.Conn {
 	default:
 		c = N.NewDeadlineConn(c) // most conn from outbound can't handle readDeadline correctly
 	}
-	cc := &conn{N.NewExtendedConn(c), nil, nil, a.Addr()}
+	cc := &conn{N.NewExtendedConn(c), nil, nil, a.Addr(), isDirectOutbound(a)}
 	cc.AppendToChains(a)
 	return cc
 }
@@ -302,8 +310,14 @@ type packetConn struct {
 	adapterName string
 	connID      string
 	adapterAddr string
+	direct      bool
+	discard     bool
 	resolveUDP  func(ctx context.Context, metadata *C.Metadata) error
 }
+
+func (c *packetConn) DiscardsPackets() bool { return c.discard }
+
+func (c *packetConn) IsDirectOutbound() bool { return c.direct }
 
 func (c *packetConn) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
 	return c.resolveUDP(ctx, metadata)
@@ -361,7 +375,8 @@ func NewPacketConn(pc net.PacketConn, a ProxyAdapter) C.PacketConn {
 	default:
 		epc = N.NewDeadlineEnhancePacketConn(epc) // most conn from outbound can't handle readDeadline correctly
 	}
-	cpc := &packetConn{epc, nil, nil, a.Name(), utils.NewUUIDV4().String(), a.Addr(), a.ResolveUDP}
+	_, discard := pc.(*nopPacketConn)
+	cpc := &packetConn{epc, nil, nil, a.Name(), utils.NewUUIDV4().String(), a.Addr(), isDirectOutbound(a), discard, a.ResolveUDP}
 	cpc.AppendToChains(a)
 	return cpc
 }

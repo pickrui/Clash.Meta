@@ -148,6 +148,18 @@ func TestTailscaleSignedInNeedsALoginProfile(t *testing.T) {
 	require.False(t, tailscaleSignedIn(dir))
 }
 
+func TestTailscaleHostDialerSessionDoesNotKeepThePreviousName(t *testing.T) {
+	saved := HostTailscaleDialer
+	t.Cleanup(func() { HostTailscaleDialer = saved })
+	HostTailscaleDialer = func(node, proxy string) C.Dialer { return nil }
+	base := TailscaleOption{Name: "Home", StateDir: "/state/a", Hostname: "phone", BasicOption: BasicOption{DialerProxy: "Relay"}}
+	renamed := base
+	renamed.Name = "Renamed"
+	require.NotEqual(t, tailscaleSessionKey(base), tailscaleSessionKey(renamed))
+	renamed.DialerProxy, base.DialerProxy = "", ""
+	require.Equal(t, tailscaleSessionKey(base), tailscaleSessionKey(renamed))
+}
+
 func TestTailscaleSessionKeyTracksServerOptions(t *testing.T) {
 	base := TailscaleOption{Name: "Home", StateDir: "/state/a", Hostname: "phone"}
 	renamed := base
@@ -278,6 +290,15 @@ func (c *testPeerClient) Ping(_ context.Context, addr netip.Addr, kind tailcfg.P
 		return nil, errPeerUnavailable
 	}
 	return &c.result, c.pingErr
+}
+
+func TestTailscaleDeviceTraffic(t *testing.T) {
+	peer := testPeer("desk.test.", true)
+	peer.RxBytes, peer.TxBytes = 13, 47
+	got := tailscaleDeviceFrom(peer)
+	if got.Rx != 13 || got.Tx != 47 {
+		t.Fatalf("rx=%d tx=%d", got.Rx, got.Tx)
+	}
 }
 
 func TestTailscaleDeviceBoundedActivity(t *testing.T) {
