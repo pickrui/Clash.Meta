@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -201,5 +202,49 @@ func TestSessionWithoutKeepaliveStaysQuiet(t *testing.T) {
 	wantOpen(t, session, 8)
 	if hearts.Load() != 0 {
 		t.Fatalf("%d heartbeats", hearts.Load())
+	}
+}
+
+func TestStaleIdleBeforeSYN(t *testing.T) {
+	var factory atomic.Pointer[padding.PaddingFactory]
+	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &factory)
+	var dials atomic.Int32
+	c := NewClient(context.Background(), func(ctx context.Context) (net.Conn, error) {
+		dials.Add(1)
+		conn, peer := net.Pipe()
+		t.Cleanup(func() { peer.Close() })
+		go io.Copy(io.Discard, peer)
+		return conn, nil
+	}, &factory, "", 0, 0, 0, false, 0)
+	defer c.Close()
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	stale := NewClientSession(conn, &factory, "")
+	stale.Close()
+	c.recycle(stale)
+	if !c.idleSession.IsEmpty() {
+		t.Fatal("closed session cached")
+	}
+	c.idleSession.Insert(1, stale)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.CreateStream(ctx); err != context.Canceled {
+		t.Fatalf("canceled: %v", err)
+	}
+	stream, err := c.CreateStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("dials = %d", dials.Load())
+	}
+	stream.Close()
+	next, err := c.CreateStream(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Close()
+	if dials.Load() != 1 {
+		t.Fatal("healthy session not reused")
 	}
 }

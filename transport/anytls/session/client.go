@@ -70,47 +70,55 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 	default:
 	}
 
-	var session *Session
-	var stream *Stream
-	var err error
-
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !c.disableReuse {
-		session = c.getIdleSession()
+		if idle := c.getIdleSession(); idle != nil {
+			stream, err := idle.openStream(func() { c.recycle(idle) })
+			if err == nil {
+				return stream, nil
+			}
+			// Only SYN has been attempted. Never retry a payload write.
+			idle.Close()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if c.die.Err() != nil {
+				return nil, io.ErrClosedPipe
+			}
+		}
 	}
-	if session == nil {
-		session, err = c.createSession(ctx)
-	}
-	if session == nil {
+	session, err := c.createSession(ctx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to create session: %w", err)
 	}
-	stream, err = session.OpenStream()
+	stream, err := session.openStream(func() { c.recycle(session) })
 	if err != nil {
 		session.Close()
 		return nil, fmt.Errorf("failed to create stream: %w", err)
 	}
-
-	stream.dieHook = func() {
-		// If Session is not closed, put this Stream to pool
-		if !session.IsClosed() {
-			if c.disableReuse {
-				session.Close()
-				return
-			}
-
-			select {
-			case <-c.die.Done():
-				// Now client has been closed
-				session.Close()
-			default:
-				c.idleSessionLock.Lock()
-				session.idleSince = time.Now()
-				c.idleSession.Insert(math.MaxUint64-session.seq, session)
-				c.idleSessionLock.Unlock()
-			}
-		}
-	}
-
 	return stream, nil
+}
+
+func (c *Client) recycle(session *Session) {
+	if session.IsClosed() {
+		return
+	}
+	if c.disableReuse {
+		session.Close()
+		return
+	}
+	c.idleSessionLock.Lock()
+	closed := c.die.Err() != nil
+	if !closed && !session.IsClosed() {
+		session.idleSince = time.Now()
+		c.idleSession.Insert(math.MaxUint64-session.seq, session)
+	}
+	c.idleSessionLock.Unlock()
+	if closed {
+		session.Close()
+	}
 }
 
 func (c *Client) getIdleSession() (idle *Session) {
@@ -146,6 +154,14 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 	}
 
 	c.sessionsLock.Lock()
+	if c.die.Err() != nil || ctx.Err() != nil {
+		c.sessionsLock.Unlock()
+		session.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, io.ErrClosedPipe
+	}
 	c.sessions[session.seq] = session
 	c.sessionsLock.Unlock()
 
