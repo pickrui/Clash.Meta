@@ -16,6 +16,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/ca"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/iface/anet"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/tailnet"
@@ -54,13 +55,20 @@ type Tailscale struct {
 
 type TailscaleOption struct {
 	BasicOption
-	Name       string `proxy:"name"`
-	Hostname   string `proxy:"hostname,omitempty"`
-	AuthKey    string `proxy:"auth-key,omitempty"`
-	ControlURL string `proxy:"control-url,omitempty"`
-	StateDir   string `proxy:"state-dir,omitempty"`
-	Ephemeral  bool   `proxy:"ephemeral,omitempty"`
-	UDP        bool   `proxy:"udp,omitempty"`
+	Name                string   `proxy:"name"`
+	Hostname            string   `proxy:"hostname,omitempty"`
+	AuthKey             string   `proxy:"auth-key,omitempty"`
+	ControlURL          string   `proxy:"control-url,omitempty"`
+	StateDir            string   `proxy:"state-dir,omitempty"`
+	Ephemeral           bool     `proxy:"ephemeral,omitempty"`
+	ListenPort          int      `proxy:"listen-port,omitempty"`
+	DERPOnly            bool     `proxy:"derp-only,omitempty"`
+	MagicDNSShortName   *bool    `proxy:"magic-dns-short-name,omitempty"`
+	DNSServers          []string `proxy:"dns-server,omitempty"`
+	UnderlyingProxy     string   `proxy:"underlying-proxy,omitempty"`
+	BindInterface       string   `proxy:"interface,omitempty"`
+	AllowOtherInterface bool     `proxy:"allow-other-interface,omitempty"`
+	UDP                 bool     `proxy:"udp,omitempty"`
 
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
 	ExitNode               string `proxy:"exit-node,omitempty"`
@@ -113,7 +121,7 @@ func init() {
 }
 
 // HostTailscaleDialer is installed by a host whose live provider table lives outside the Go tunnel.
-var HostTailscaleDialer func(node, proxy string) C.Dialer
+var HostTailscaleDialer func(node, proxy, bind string, allowOther bool) C.Dialer
 
 func (o *TailscaleOption) usesHostDialer() bool {
 	return o.DialerForAPI == nil && o.DialerProxy != "" && HostTailscaleDialer != nil
@@ -121,12 +129,48 @@ func (o *TailscaleOption) usesHostDialer() bool {
 
 func (o *TailscaleOption) NewDialer(opts []dialer.Option) C.Dialer {
 	if o.usesHostDialer() {
-		return HostTailscaleDialer(o.Name, o.DialerProxy)
+		return HostTailscaleDialer(o.Name, o.DialerProxy, o.Interface, o.AllowOtherInterface)
 	}
 	return o.BasicOption.NewDialer(opts)
 }
 
 func NewTailscale(option TailscaleOption) (*Tailscale, error) {
+	if option.BindInterface != "" {
+		if option.Interface != "" && option.BindInterface != option.Interface {
+			return nil, errors.New("conflicting tailscale interfaces")
+		}
+		option.Interface = option.BindInterface
+	}
+	if option.ListenPort < 0 || option.ListenPort > 65535 {
+		return nil, errors.New("invalid tailscale listen-port")
+	}
+	if via := strings.TrimSpace(option.UnderlyingProxy); option.UnderlyingProxy != "" {
+		if via == "" || via == option.Name || option.DialerProxy != "" {
+			return nil, errors.New("invalid or conflicting tailscale upstream")
+		}
+		option.UnderlyingProxy = via
+		if via != "DIRECT" {
+			option.DialerProxy = via
+			option.DERPOnly = true
+		}
+	}
+	var servers []string
+	for _, v := range option.DNSServers {
+		v = strings.TrimSpace(v)
+		if strings.EqualFold(v, "system") {
+			continue
+		}
+		addr, err := netip.ParseAddr(v)
+		if err != nil || addr.Zone() != "" || !addr.IsGlobalUnicast() {
+			return nil, errors.New("invalid tailscale dns-server")
+		}
+		servers = append(servers, addr.Unmap().String())
+	}
+	option.DNSServers = servers
+	option.ExitNode = strings.TrimSpace(option.ExitNode)
+	if strings.EqualFold(option.ExitNode, "none") {
+		option.ExitNode = ""
+	}
 	if option.StateDir == "" {
 		option.StateDir = "tailscale"
 	}
@@ -158,7 +202,11 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 		ctx:        ctx,
 		cancel:     cancel,
 	}
-	outbound.dialer = option.NewDialer(outbound.DialOptions())
+	options := outbound.DialOptions()
+	if option.Interface != "" && option.DialerProxy == "" && option.DialerForAPI == nil {
+		options = append(options, dialer.WithFallbackBind(true))
+	}
+	outbound.dialer = option.NewDialer(options)
 	outbound.dnsTransport = tailscaleDNSTransport{tailscale: outbound}
 	outbound.dnsResolver = dns.NewResolverFromClient(outbound.dnsTransport)
 	return outbound, nil
@@ -169,17 +217,43 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 	option := t.option
 	systemDialer := t.dialer
+	physical := option.Interface != "" && option.DialerProxy == "" && option.DialerForAPI == nil
+	var localEndpoint func(netip.Addr) bool
+	if option.Interface != "" && !option.DERPOnly {
+		localEndpoint = func(ip netip.Addr) bool {
+			itf, err := iface.ResolveInterface(option.Interface)
+			if err != nil || itf.Flags&net.FlagUp == 0 {
+				return option.AllowOtherInterface
+			}
+			return tailnetLocalAddress(itf, ip)
+		}
+	}
+	if physical {
+		systemDialer = &tailnetInterfaceDialer{Dialer: systemDialer, name: option.Interface, allowOther: option.AllowOtherInterface,
+			fallback: dialer.NewDialer(append(t.DialOptions(), dialer.WithInterface(""))...)}
+	}
 	return func(authKey string) *tsnet.Server {
 		if authKey == "" {
 			authKey = option.AuthKey
 		}
-		control := newTailscaleControlRoute(option, systemDialer)
+		controlOption := option
+		if option.UnderlyingProxy != "" {
+			controlOption.DialerProxy = ""
+			controlOption.Interface = ""
+			controlOption.RoutingMark = 0
+		}
+		control := newTailscaleControlRoute(controlOption, systemDialer)
 		return &tsnet.Server{
-			Dir:        option.StateDir,
-			Hostname:   option.Hostname,
-			AuthKey:    authKey,
-			ControlURL: option.ControlURL,
-			Ephemeral:  option.Ephemeral,
+			Dir:                  option.StateDir,
+			Hostname:             option.Hostname,
+			AuthKey:              authKey,
+			ControlURL:           option.ControlURL,
+			Ephemeral:            option.Ephemeral,
+			Port:                 uint16(option.ListenPort),
+			DERPOnly:             option.DERPOnly,
+			RestrictIngress:      true,
+			LocalEndpointAllowed: localEndpoint,
+			TailnetResolvers:     option.DNSServers,
 			SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
 				log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
 				conn, err := control.DialContext(ctx, network, address)
@@ -197,7 +271,9 @@ func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 				log.Debugln("[Tailscale](%s) LookupHook: start lookup %s", option.Name, host)
 				var ips []netip.Addr
 				var err error
-				if named, ok := systemDialer.(interface {
+				if option.UnderlyingProxy != "" && strings.EqualFold(strings.TrimSuffix(host, "."), control.host) {
+					ips, err = resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver.Load())
+				} else if named, ok := systemDialer.(interface {
 					LookupTailnetHost(context.Context, string) ([]netip.Addr, error)
 				}); ok {
 					ips, err = named.LookupTailnetHost(ctx, host)
@@ -260,6 +336,7 @@ func (t *Tailscale) releaseLocked() {
 	if t.session == nil {
 		return
 	}
+	_ = t.session.revoke(t.seq)
 	t.unregister()
 	tailscaleSessions.release(t.session)
 	t.session = nil
@@ -428,6 +505,7 @@ func (t *Tailscale) Logout(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	_ = session.revoke(0)
 	if err = lc.Logout(ctx); err != nil {
 		return err
 	}
@@ -453,7 +531,9 @@ func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 	if err != nil {
 		return nil, err
 	}
-	return session.statusFrom(status, observed), nil
+	result := session.statusFrom(status, observed)
+	session.accessStatus(t.seq, result)
+	return result, nil
 }
 
 // HasExitNode reports whether Internet traffic sent to this outbound has a
@@ -534,11 +614,13 @@ func (t *Tailscale) PingPeers(ctx context.Context) (time.Duration, error) {
 func buildTailscaleMaskedPrefs(option TailscaleOption) *ipn.MaskedPrefs {
 	// The state directory retains preferences across server replacements.
 	mp := &ipn.MaskedPrefs{
+		ShieldsUpSet: true, AdvertiseRoutesSet: true,
 		ExitNodeIDSet:             true,
 		ExitNodeIPSet:             true,
 		AutoExitNodeSet:           true,
 		ExitNodeAllowLANAccessSet: true,
 	}
+	mp.ShieldsUp = true
 	if option.AcceptRoutes != nil {
 		mp.RouteAll = *option.AcceptRoutes
 		mp.RouteAllSet = true
@@ -643,7 +725,7 @@ func (t *Tailscale) routedAddr(ctx context.Context, metadata *C.Metadata) (netip
 	if routes.Contains(metadata.DstIP) {
 		return metadata.DstIP, true
 	}
-	if t.HasExitNode() {
+	if t.HasExitNode() || !strings.Contains(strings.TrimSuffix(metadata.Host, "."), ".") {
 		return netip.Addr{}, false
 	}
 	if _, err := resolveIPWithResolver(ctx, metadata.Host, t.prefer, t.dnsResolver); err == nil {
@@ -703,7 +785,23 @@ func (t tailscaleDNSTransport) ExchangeContext(ctx context.Context, msg *D.Msg) 
 	if err != nil {
 		return nil, err
 	}
-	response, _, err := lc.QueryDNS(ctx, q.Name, qtypeName)
+	name := q.Name
+	if short := tailnet.NormalizeName(name); !strings.Contains(short, ".") {
+		routes := session.Routes()
+		if routes == nil || !routes.MatchHost(short) {
+			return nil, errors.New("unknown tailnet short name")
+		}
+		status, err := lc.StatusWithoutPeers(ctx)
+		if err != nil {
+			return nil, err
+		}
+		suffix := tailscaleMagicDNSSuffix(status)
+		if suffix == "" {
+			return nil, errors.New("missing tailnet suffix")
+		}
+		name = short + "." + suffix + "."
+	}
+	response, _, err := lc.QueryDNS(ctx, name, qtypeName)
 	if err != nil {
 		return nil, err
 	}
@@ -712,6 +810,14 @@ func (t tailscaleDNSTransport) ExchangeContext(ctx context.Context, msg *D.Msg) 
 		return nil, err
 	}
 	responseMsg.Id = msg.Id
+	if q.Name != name {
+		responseMsg.Question = msg.Question
+		for _, rr := range responseMsg.Answer {
+			if strings.EqualFold(rr.Header().Name, name) {
+				rr.Header().Name = q.Name
+			}
+		}
+	}
 	return &responseMsg, nil
 }
 
@@ -736,4 +842,47 @@ func (t *Tailscale) Close() error {
 		t.releaseLocked()
 	}
 	return nil
+}
+
+func tailnetLocalAddress(itf *iface.Interface, ip netip.Addr) bool {
+	for _, addr := range itf.Addresses {
+		if addr.Addr().Unmap() == ip.Unmap() {
+			return true
+		}
+	}
+	return false
+}
+
+type tailnetInterfaceDialer struct {
+	C.Dialer
+	name       string
+	allowOther bool
+	fallback   C.Dialer
+}
+
+func (d *tailnetInterfaceDialer) path() (C.Dialer, error) {
+	itf, err := iface.ResolveInterface(d.name)
+	if err == nil && itf.Flags&net.FlagUp != 0 && dialer.DefaultSocketHook == nil {
+		return d.Dialer, nil
+	}
+	if d.allowOther {
+		return d.fallback, nil
+	}
+	return nil, iface.ErrIfaceNotFound
+}
+
+func (d *tailnetInterfaceDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	via, err := d.path()
+	if err != nil {
+		return nil, err
+	}
+	return via.DialContext(ctx, network, address)
+}
+
+func (d *tailnetInterfaceDialer) ListenPacket(ctx context.Context, network, address string, peer netip.AddrPort) (net.PacketConn, error) {
+	via, err := d.path()
+	if err != nil {
+		return nil, err
+	}
+	return via.ListenPacket(ctx, network, address, peer)
 }

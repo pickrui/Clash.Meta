@@ -129,6 +129,22 @@ func serveFixture(control *testcontrol.Server, probes *failingDERP, info descrip
 			if !control.CompleteAuth(r.URL.Query().Get("url")) {
 				http.Error(w, "unknown auth URL", http.StatusNotFound)
 			}
+		case "/routes":
+			var pub key.NodePublic
+			if err := pub.UnmarshalText([]byte(r.URL.Query().Get("key"))); err != nil {
+				http.Error(w, "bad fixture key", http.StatusBadRequest)
+				return
+			}
+			var routes []netip.Prefix
+			for _, v := range r.URL.Query()["route"] {
+				p, err := netip.ParsePrefix(v)
+				if err != nil {
+					http.Error(w, "bad route", http.StatusBadRequest)
+					return
+				}
+				routes = append(routes, p)
+			}
+			control.SetSubnetRoutes(pub, routes)
 		case "/expire":
 			control.SetExpireAllNodes(true)
 		case "/failed-probes":

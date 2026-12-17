@@ -301,7 +301,11 @@ type Server struct {
 	// Port is the UDP port to listen on for WireGuard and peer-to-peer
 	// traffic. If zero, a port is automatically selected. Leave this
 	// field at zero unless you know what you are doing.
-	Port uint16
+	Port                 uint16
+	DERPOnly             bool
+	LocalEndpointAllowed func(netip.Addr) bool
+	RestrictIngress      bool
+	TailnetResolvers     []string
 
 	// SystemDialer optionally specifies how tsnet dials non-Tailscale
 	// infrastructure such as control, DERP, and logtail.
@@ -901,17 +905,19 @@ func (s *Server) start() (reterr error) {
 	s.dialer.LookupHook = s.LookupHook
 	s.dialer.SetBus(sys.Bus.Get())
 	eng, err := wgengine.NewUserspaceEngine(tsLogf, wgengine.Config{
-		Tun:           s.Tun,
-		EventBus:      sys.Bus.Get(),
-		ListenPort:    s.Port,
-		NetMon:        s.netMon,
-		Dialer:        s.dialer,
-		LookupHook:    s.LookupHook,
-		SetSubsystem:  sys.Set,
-		ControlKnobs:  sys.ControlKnobs(),
-		HealthTracker: sys.HealthTracker.Get(),
-		ExtraRootCAs:  sys.ExtraRootCAs,
-		Metrics:       sys.UserMetricsRegistry(),
+		Tun:                  s.Tun,
+		EventBus:             sys.Bus.Get(),
+		ListenPort:           s.Port,
+		DERPOnly:             s.DERPOnly,
+		LocalEndpointAllowed: s.LocalEndpointAllowed,
+		NetMon:               s.netMon,
+		Dialer:               s.dialer,
+		LookupHook:           s.LookupHook,
+		SetSubsystem:         sys.Set,
+		ControlKnobs:         sys.ControlKnobs(),
+		HealthTracker:        sys.HealthTracker.Get(),
+		ExtraRootCAs:         sys.ExtraRootCAs,
+		Metrics:              sys.UserMetricsRegistry(),
 	})
 	if err != nil {
 		return err
@@ -937,6 +943,7 @@ func (s *Server) start() (reterr error) {
 		// packets for tsnet listeners and outbound connection replies.
 		ns.CheckLocalTransportEndpoints = true
 	}
+	ns.RestrictIngress = s.RestrictIngress
 	ns.GetTCPHandlerForFlow = s.getTCPHandlerForFlow
 	ns.GetUDPHandlerForFlow = s.getUDPHandlerForFlow
 	s.netstack = ns
@@ -992,11 +999,15 @@ func (s *Server) start() (reterr error) {
 	lb.SetVarRoot(s.rootPath)
 	s.logf("tsnet starting with hostname %q, varRoot %q", s.hostname, s.rootPath)
 	s.lb = lb
+	if s.RestrictIngress {
+		lb.TailnetResolvers = append([]string{}, s.TailnetResolvers...)
+	}
 	if err := ns.Start(lb); err != nil {
 		return fmt.Errorf("failed to start netstack: %w", err)
 	}
 	closePool.addFunc(func() { s.lb.Shutdown() })
 	prefs := ipn.NewPrefs()
+	prefs.ShieldsUp = s.RestrictIngress
 	prefs.Hostname = s.hostname
 	prefs.WantRunning = true
 	prefs.ControlURL = s.getControlURL()
@@ -2355,6 +2366,9 @@ func (s *Server) CapturePcap(ctx context.Context, pcapFile string) error {
 
 	return nil
 }
+
+// IngressBackend is available to the restricted ingress handler after Start.
+func (s *Server) IngressBackend() *ipnlocal.LocalBackend { return s.lb }
 
 // Sys returns a handle to the Tailscale subsystems of this node.
 //

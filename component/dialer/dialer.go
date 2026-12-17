@@ -145,6 +145,13 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
 // DialIPContext pins an already selected IP and port. Skip hosts, DNS and
 // IP4P rewriting, but retain socket protection, interface binding and marks.
 func DialIPContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return DialIPBound(ctx, network, address, "", 0)
+}
+
+func DialIPBound(ctx context.Context, network, address, bind string, mark int) (net.Conn, error) {
+	if DefaultSocketHook != nil && (bind != "" || mark != 0) {
+		return nil, net.InvalidAddrError("socket hook cannot enforce binding")
+	}
 	target, err := netip.ParseAddrPort(address)
 	if err != nil {
 		return nil, err
@@ -153,7 +160,7 @@ func DialIPContext(ctx context.Context, network, address string) (net.Conn, erro
 	if ip.Is6() && resolver.DisableIPv6.Load() {
 		return nil, resolver.ErrIPVersion
 	}
-	return dialResolved(ctx, network, ip, strconv.Itoa(int(target.Port())), option{})
+	return dialResolved(ctx, network, ip, strconv.Itoa(int(target.Port())), option{interfaceName: bind, routingMark: mark})
 }
 
 func dialContext(ctx context.Context, network string, destination netip.Addr, port string, opt option) (net.Conn, error) {

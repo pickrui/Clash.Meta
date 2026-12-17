@@ -21,6 +21,7 @@ import (
 
 	"github.com/metacubex/tailscale/ipn"
 	"github.com/metacubex/tailscale/ipn/ipnstate"
+	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/tsnet"
 )
 
@@ -245,6 +246,8 @@ type tailscaleSession struct {
 	backendInitCh   chan struct{}
 	backendInitErr  error
 
+	access        sessionAccess
+	exitMu        sync.Mutex
 	firstDial     sync.Once
 	peers         atomic.Pointer[peerIndex]
 	routes        atomic.Pointer[tailnet.Routes]
@@ -317,6 +320,7 @@ func (s *tailscaleSession) start() (startedNow bool, err error) {
 		return true, err
 	}
 	s.serverRunning = true
+	s.installIngress()
 	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
 	if err = s.applyPrefs(ctx); err != nil {
@@ -356,6 +360,7 @@ func (s *tailscaleSession) closeLocked(reason error) {
 	}
 	s.closeErr = reason
 	s.closed.Store(true)
+	_ = s.revoke(0)
 	s.cancel()
 	s.setBackendInitialized(reason)
 	s.routes.Store(nil)
@@ -435,10 +440,54 @@ func (s *tailscaleSession) applyPrefs(ctx context.Context) error {
 	return err
 }
 
+func resolveTailnetExit(selector string, status *ipnstate.Status) tailcfg.StableNodeID {
+	wanted := tailnet.NormalizeName(strings.TrimSpace(selector))
+	if wanted == "" || wanted == "none" {
+		return ""
+	}
+	ip, _ := netip.ParseAddr(wanted)
+	var selected *ipnstate.PeerStatus
+	suffix := tailscaleMagicDNSSuffix(status)
+	for _, p := range status.Peer {
+		if p == nil || !p.ExitNodeOption || p.ID == "" {
+			continue
+		}
+		name := tailnet.NormalizeName(p.DNSName)
+		short, domain, hasDomain := strings.Cut(name, ".")
+		if wanted == "auto" {
+			if !p.Online || p.Expired {
+				continue
+			}
+		} else if ip.IsValid() {
+			match := false
+			for _, addr := range p.TailscaleIPs {
+				if ip.Unmap() == addr.Unmap() {
+					match = true
+					break
+				}
+			}
+			if !match {
+				continue
+			}
+		} else if !strings.EqualFold(string(p.ID), wanted) && name != wanted && !(hasDomain && suffix != "" && domain == suffix && short == wanted) {
+			continue
+		}
+		if selected != nil {
+			return ""
+		}
+		selected = p
+	}
+	if selected == nil || !selected.Online || selected.Expired {
+		return ""
+	}
+	return selected.ID
+}
+
 func (s *tailscaleSession) applyExitNodePrefs(ctx context.Context) error {
+	s.exitMu.Lock()
+	defer s.exitMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-
 	lc, err := s.server.LocalClient()
 	if err != nil {
 		return err
@@ -447,24 +496,22 @@ func (s *tailscaleSession) applyExitNodePrefs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	mp := &ipn.MaskedPrefs{
-		ExitNodeIPSet: true,
-	}
-	if s.option.ExitNodeAllowLANAccess != nil {
-		mp.ExitNodeAllowLANAccess = *s.option.ExitNodeAllowLANAccess
-		mp.ExitNodeAllowLANAccessSet = true
-	}
-	if err = mp.SetExitNodeIP(s.option.ExitNode, status); err != nil {
+	id := resolveTailnetExit(s.option.ExitNode, status)
+	prefs, err := lc.GetPrefs(ctx)
+	if err != nil {
 		return err
 	}
+	lan := id != "" && s.option.ExitNodeAllowLANAccess != nil && *s.option.ExitNodeAllowLANAccess
+	if prefs.ExitNodeID == id && !prefs.ExitNodeIP.IsValid() && prefs.ExitNodeAllowLANAccess == lan && prefs.AutoExitNode == "" {
+		return nil
+	}
+	mp := &ipn.MaskedPrefs{ExitNodeIDSet: true, ExitNodeIPSet: true, AutoExitNodeSet: true, ExitNodeAllowLANAccessSet: true}
+	mp.ExitNodeID = id
+	mp.ExitNodeAllowLANAccess = lan
 	_, err = lc.EditPrefs(ctx, mp)
 	return err
 }
 
-// watchRoutes rebuilds the TAILNET routes when peers join, leave or change,
-// or the backend state changes. Legacy netmap notifications are not emitted on
-// every platform, and per-field peer patches (online, endpoints) arrive
-// separately so they do not trigger a rebuild.
 func (s *tailscaleSession) watchRoutes() {
 	lc, err := s.server.LocalClient()
 	if err != nil {
@@ -487,7 +534,7 @@ func (s *tailscaleSession) watchRoutes() {
 			if err != nil {
 				break
 			}
-			if n.State == nil && n.SelfChange == nil && len(n.PeersChanged) == 0 && len(n.PeersRemoved) == 0 {
+			if n.State == nil && n.SelfChange == nil && len(n.PeersChanged) == 0 && len(n.PeersRemoved) == 0 && (!tailscaleExitNodeNeedsStatus(s.option) || len(n.PeerChangedPatch) == 0) {
 				continue
 			}
 			select {
@@ -531,8 +578,20 @@ func (s *tailscaleSession) updateRoutes() {
 	if err != nil {
 		return
 	}
+	if g := s.access.current.Load(); g != nil && (status.BackendState != ipn.Running.String() || status.Self == nil || status.Self.ID != g.self.id || status.Self.Expired || !g.owns(s.localNode())) {
+		_ = s.revoke(g.owner)
+	}
 	s.trackPeers(status, observed)
-	s.routes.Store(buildTailnetRoutes(status, s.option.AcceptRoutes != nil && *s.option.AcceptRoutes))
+	var dns tailcfg.DNSConfig
+	if nm := s.server.IngressBackend().NetMapNoPeers(); nm != nil {
+		dns = nm.DNS
+	}
+	s.routes.Store(tailnetRoutes(status, s.option.AcceptRoutes != nil && *s.option.AcceptRoutes, s.option.MagicDNSShortName != nil && *s.option.MagicDNSShortName, dns))
+	if tailscaleExitNodeNeedsStatus(s.option) && status.BackendState == ipn.Running.String() {
+		if err := s.applyExitNodePrefs(ctx); err != nil && ctx.Err() == nil {
+			log.Warnln("[Tailscale] refresh exit: %v", err)
+		}
+	}
 }
 
 func tailscaleMagicDNSSuffix(status *ipnstate.Status) string {
@@ -548,14 +607,16 @@ func tailscaleMagicDNSSuffix(status *ipnstate.Status) string {
 // public sites. With accepted routes, the subnets control made each peer the
 // primary router for are claimed too, as the official client routes them.
 // Exit traffic is left to explicit rules.
-func buildTailnetRoutes(status *ipnstate.Status, acceptRoutes bool) *tailnet.Routes {
+func tailnetRoutes(status *ipnstate.Status, acceptRoutes, shortNamesEnabled bool, dns tailcfg.DNSConfig) *tailnet.Routes {
 	if status.BackendState != ipn.Running.String() {
 		return nil
 	}
 	var names []string
-	var addrs []netip.Addr
+	addrs := append([]netip.Addr(nil), status.TailscaleIPs...)
 	var subnets []netip.Prefix
 	shortNames := map[string]int{}
+	localNames := map[string]bool{}
+	localSuffix := tailscaleMagicDNSSuffix(status)
 	for _, peer := range status.Peer {
 		addrs = append(addrs, peer.TailscaleIPs...)
 		if acceptRoutes && peer.PrimaryRoutes != nil {
@@ -566,16 +627,40 @@ func buildTailnetRoutes(status *ipnstate.Status, acceptRoutes bool) *tailnet.Rou
 			continue
 		}
 		names = append(names, name)
-		if short, _, ok := strings.Cut(name, "."); ok && short != "" {
+		if short, suffix, ok := strings.Cut(name, "."); ok && short != "" {
+			if suffix != "" && suffix == localSuffix {
+				localNames[short] = true
+			}
 			shortNames[short]++
 		}
 	}
+	if status.Self != nil {
+		names = append(names, status.Self.DNSName)
+	}
+	for _, rec := range dns.ExtraRecords {
+		if rec.Type != "" && rec.Type != "A" && rec.Type != "AAAA" {
+			continue
+		}
+		name := tailnet.NormalizeName(rec.Name)
+		names = append(names, name)
+		if short, domain, ok := strings.Cut(name, "."); ok && short != "" && domain != "" && domain == localSuffix {
+			localNames[short] = true
+			if shortNames[short] == 0 {
+				shortNames[short] = 1
+			}
+		}
+	}
 	for short, count := range shortNames {
-		if count == 1 {
+		if count == 1 && localNames[short] && shortNamesEnabled {
 			names = append(names, short)
 		}
 	}
 	var suffixes []string
+	for suffix := range dns.Routes {
+		if name := tailnet.NormalizeName(suffix); name != "" {
+			suffixes = append(suffixes, name)
+		}
+	}
 	if suffix := tailscaleMagicDNSSuffix(status); strings.HasSuffix(suffix, ".ts.net") {
 		suffixes = append(suffixes, suffix)
 	}
@@ -666,6 +751,12 @@ func tailscaleSessionKey(option TailscaleOption) string {
 		AuthKey                string
 		ControlURL             string
 		Ephemeral              bool
+		ListenPort             int
+		DERPOnly               bool
+		MagicDNSShortName      *bool
+		DNSServers             []string
+		UnderlyingProxy        string
+		AllowOtherInterface    bool
 		AcceptRoutes           *bool
 		ExitNode               string
 		ExitNodeAllowLANAccess *bool
@@ -681,6 +772,8 @@ func tailscaleSessionKey(option TailscaleOption) string {
 		option.AuthKey,
 		option.ControlURL,
 		option.Ephemeral,
+		option.ListenPort, option.DERPOnly, option.MagicDNSShortName,
+		option.DNSServers, option.UnderlyingProxy, option.AllowOtherInterface,
 		option.AcceptRoutes,
 		option.ExitNode,
 		option.ExitNodeAllowLANAccess,

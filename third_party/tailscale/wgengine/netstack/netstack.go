@@ -209,7 +209,8 @@ type Impl struct {
 	// traffic destined to non-local IPs (i.e. whether it should
 	// be a subnet router).
 	// It can only be set before calling Start.
-	ProcessSubnets bool
+	ProcessSubnets  bool
+	RestrictIngress bool
 
 	ipstack   *stack.Stack
 	linkEP    *linkEndpoint
@@ -1430,6 +1431,9 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) 
 	}
 
 	destIP := p.Dst.Addr()
+	if ns.RestrictIngress && (destIP == serviceIP || destIP == serviceIPv6 || (!ns.isLocalIP(destIP) && p.IPProto != ipproto.TCP && p.IPProto != ipproto.UDP)) {
+		return filter.DropSilently, gro
+	}
 
 	// If this is an echo request and we're a subnet router, handle pings
 	// ourselves instead of forwarding the packet on.
@@ -1683,7 +1687,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 		return
 	}
 
-	if ns.lb != nil {
+	if ns.lb != nil && !ns.RestrictIngress {
 		handler, opts := ns.lb.TCPHandlerForDst(clientRemoteAddrPort, dstAddrPort)
 		if handler != nil {
 			c := getConnOrReset(opts...) // will send a RST if it fails
@@ -1974,6 +1978,17 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 		ns.logf("[v2] UDP ForwarderRequest: %v", stringifyTEI(sess))
 	}
 	var wq waiter.Queue
+	var release func()
+	if ns.RestrictIngress {
+		if addr, ok := ipPortOfNetstackAddr(sess.LocalAddress, sess.LocalPort); ok && !ns.isLocalIP(addr.Addr()) {
+			release = func() { ns.removeSubnetAddress(addr.Addr()) }
+			defer func() {
+				if release != nil {
+					release()
+				}
+			}()
+		}
+	}
 	ep, err := r.CreateEndpoint(&wq)
 	if err != nil {
 		ns.logf("acceptUDP: could not create endpoint: %v", err)
@@ -2016,7 +2031,14 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 				ep.Close()
 				return
 			}
-			go h(gonet.NewUDPConn(&wq, ep))
+			done := release
+			release = nil
+			go func() {
+				if done != nil {
+					defer done()
+				}
+				h(gonet.NewUDPConn(&wq, ep))
+			}()
 			return
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/metacubex/mihomo/component/iface"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/tailnet"
 	C "github.com/metacubex/mihomo/constant"
@@ -151,7 +152,7 @@ func TestTailscaleSignedInNeedsALoginProfile(t *testing.T) {
 func TestTailscaleHostDialerSessionDoesNotKeepThePreviousName(t *testing.T) {
 	saved := HostTailscaleDialer
 	t.Cleanup(func() { HostTailscaleDialer = saved })
-	HostTailscaleDialer = func(node, proxy string) C.Dialer { return nil }
+	HostTailscaleDialer = func(node, proxy, bind string, allowOther bool) C.Dialer { return nil }
 	base := TailscaleOption{Name: "Home", StateDir: "/state/a", Hostname: "phone", BasicOption: BasicOption{DialerProxy: "Relay"}}
 	renamed := base
 	renamed.Name = "Renamed"
@@ -198,7 +199,7 @@ func TestBuildTailnetRoutes(t *testing.T) {
 			key.NewNode().Public(): testPeer("office.shared.ts.net.", true, "100.64.0.4"),
 		},
 	}
-	routes := buildTailnetRoutes(status, true)
+	routes := tailnetRoutes(status, true, true, tailcfg.DNSConfig{})
 	for _, host := range []string{"nas", "nas.tail1234.ts.net", "printer.tail1234.ts.net", "tail1234.ts.net", "office.shared.ts.net"} {
 		require.True(t, routes.MatchHost(host), host)
 	}
@@ -213,14 +214,14 @@ func TestBuildTailnetRoutes(t *testing.T) {
 	// are claimed, not the whole domain.
 	status.CurrentTailnet.MagicDNSSuffix = "example.com"
 	status.Peer[key.NewNode().Public()] = testPeer("vault.example.com.", true, "100.64.0.5")
-	routes = buildTailnetRoutes(status, true)
+	routes = tailnetRoutes(status, true, true, tailcfg.DNSConfig{})
 	require.True(t, routes.MatchHost("vault.example.com"))
 	require.True(t, routes.MatchHost("vault"))
 	require.False(t, routes.MatchHost("www.example.com"))
 	require.False(t, routes.MatchHost("example.com"))
 
 	status.BackendState = ipn.NeedsLogin.String()
-	require.Nil(t, buildTailnetRoutes(status, true))
+	require.Nil(t, tailnetRoutes(status, true, true, tailcfg.DNSConfig{}))
 }
 
 func TestBuildTailnetRoutesClaimsApprovedSubnets(t *testing.T) {
@@ -235,7 +236,7 @@ func TestBuildTailnetRoutesClaimsApprovedSubnets(t *testing.T) {
 		BackendState: ipn.Running.String(),
 		Peer:         map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): router},
 	}
-	routes := buildTailnetRoutes(status, true)
+	routes := tailnetRoutes(status, true, true, tailcfg.DNSConfig{})
 	for _, addr := range []string{"100.64.0.6", "198.51.100.7", "2001:db8:42::7", "::ffff:198.51.100.7"} {
 		require.True(t, routes.MatchAddr(netip.MustParseAddr(addr)), addr)
 	}
@@ -243,7 +244,7 @@ func TestBuildTailnetRoutesClaimsApprovedSubnets(t *testing.T) {
 	require.False(t, routes.MatchAddr(netip.MustParseAddr("203.0.113.7")))
 
 	// Without accepted routes tsnet cannot reach the subnet, so it stays unclaimed.
-	routes = buildTailnetRoutes(status, false)
+	routes = tailnetRoutes(status, false, true, tailcfg.DNSConfig{})
 	require.True(t, routes.MatchAddr(netip.MustParseAddr("100.64.0.6")))
 	require.False(t, routes.MatchAddr(netip.MustParseAddr("198.51.100.7")))
 }
@@ -673,4 +674,70 @@ func TestTailscaleControlFollowsRules(t *testing.T) {
 	_, err = route.DialContext(context.Background(), "tcp", "192.200.0.113:443")
 	require.NoError(t, err)
 	require.Len(t, system.dialed, 2, "a server inside a learned route is dialed outside it")
+}
+
+func TestTailscaleExitSelectionAndShortNames(t *testing.T) {
+	a := testPeer("Edge.home.ts.net.", true, "100.64.0.2", "fd7a:115c:a1e0::2")
+	b := testPeer("edge.shared.ts.net.", false, "100.64.0.3")
+	a.ID, a.ExitNodeOption = "n-A", true
+	b.ID, b.ExitNodeOption = "n-B", true
+	status := &ipnstate.Status{BackendState: ipn.Running.String(), MagicDNSSuffix: "home.ts.net", Peer: map[key.NodePublic]*ipnstate.PeerStatus{key.NewNode().Public(): a, key.NewNode().Public(): b}}
+	for _, v := range []string{"Edge", "edge.home.TS.net.", "N-a", "100.64.0.2", "fd7a:115c:a1e0:0:0:0:0:2", "auto"} {
+		require.Equal(t, a.ID, resolveTailnetExit(v, status), v)
+	}
+	for _, v := range []string{"none", "n-B", "edge.shared.ts.net", "100.64.0.3"} {
+		require.Empty(t, resolveTailnetExit(v, status))
+	}
+	b.Online = true
+	require.Empty(t, resolveTailnetExit("auto", status))
+	b.DNSName = "other.shared.ts.net."
+	require.False(t, tailnetRoutes(status, true, true, tailcfg.DNSConfig{}).MatchHost("other"))
+	require.False(t, tailnetRoutes(status, true, false, tailcfg.DNSConfig{}).MatchHost("edge"))
+	require.True(t, tailnetRoutes(status, true, true, tailcfg.DNSConfig{}).MatchHost("edge"))
+	a.Expired = true
+	require.Equal(t, b.ID, resolveTailnetExit("auto", status))
+	b.Online = false
+	require.Empty(t, resolveTailnetExit("auto", status))
+	_, err := NewTailscale(TailscaleOption{ListenPort: 65536})
+	require.Error(t, err)
+}
+
+func TestTailscaleDNSAndRelaySettings(t *testing.T) {
+	status := &ipnstate.Status{BackendState: ipn.Running.String(), MagicDNSSuffix: "home.ts.net"}
+	dns := tailcfg.DNSConfig{ExtraRecords: []tailcfg.DNSRecord{{Name: "NAS.home.ts.net.", Value: "100.64.0.1"}, {Name: "other.shared.ts.net", Value: "100.64.0.2"}}}
+	r := tailnetRoutes(status, false, true, dns)
+	require.True(t, r.MatchHost("nas"))
+	require.False(t, r.MatchHost("other"))
+	require.True(t, r.MatchHost("other.shared.ts.net"))
+	require.False(t, tailnetRoutes(status, false, false, dns).MatchHost("nas"))
+	useTailscaleHome(t)
+	node, err := NewTailscale(TailscaleOption{Name: "work", DNSServers: []string{"system", "100.64.0.2"}, UnderlyingProxy: "via"})
+	require.NoError(t, err)
+	defer node.Close()
+	require.Equal(t, "via", node.ProxyInfo().DialerProxy)
+	require.Equal(t, []string{"100.64.0.2"}, node.option.DNSServers)
+	require.True(t, node.serverFactory()("").DERPOnly)
+	_, err = NewTailscale(TailscaleOption{BasicOption: BasicOption{DialerProxy: "first"}, UnderlyingProxy: "second"})
+	require.Error(t, err)
+}
+
+func TestTailscaleInterfaceEndpointChanges(t *testing.T) {
+	itf := &iface.Interface{Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.5/24"), netip.MustParsePrefix("2001:db8::5/64")}}
+	old := netip.MustParseAddr("192.0.2.5")
+	require.True(t, tailnetLocalAddress(itf, old))
+	require.True(t, tailnetLocalAddress(itf, netip.MustParseAddr("2001:db8::5")))
+	require.False(t, tailnetLocalAddress(itf, netip.MustParseAddr("192.0.2.6")))
+	itf.Addresses = []netip.Prefix{netip.MustParsePrefix("192.0.2.6/24")}
+	require.False(t, tailnetLocalAddress(itf, old))
+}
+
+func TestTailscaleInterfaceDoesNotFallBackByDefault(t *testing.T) {
+	fallback := &controlSystemDialer{}
+	d := &tailnetInterfaceDialer{name: "fixture-missing-interface", fallback: fallback}
+	_, err := d.path()
+	require.Error(t, err)
+	d.allowOther = true
+	next, err := d.path()
+	require.NoError(t, err)
+	require.Same(t, fallback, next)
 }

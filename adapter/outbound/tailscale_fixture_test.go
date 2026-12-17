@@ -110,14 +110,18 @@ func useTailscaleHome(t *testing.T) {
 func newFixtureTailscale(t *testing.T, fixture tailscaleFixture, name, stateDir string) *Tailscale {
 	t.Helper()
 	tailscale, err := NewTailscale(TailscaleOption{
-		Name:       name,
-		ControlURL: fixture.Control,
-		StateDir:   stateDir,
-		Hostname:   "flclash",
-		UDP:        true,
+		Name:              name,
+		ControlURL:        fixture.Control,
+		StateDir:          stateDir,
+		Hostname:          "flclash",
+		MagicDNSShortName: new(true),
+		UDP:               true,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = tailscale.Close() })
+	t.Cleanup(func() {
+		_ = tailscale.Close()
+		tailscaleSessions.forget(tailscale.option.StateDir)
+	})
 	return tailscale
 }
 
@@ -306,7 +310,10 @@ func TestTailscaleFixtureSubnetRoute(t *testing.T) {
 		UDP:          true,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = tailscale.Close() })
+	t.Cleanup(func() {
+		_ = tailscale.Close()
+		tailscaleSessions.forget(tailscale.option.StateDir)
+	})
 	tailscale.Warm()
 	waitTailscaleStatus(t, ctx, tailscale, runningWithPeer)
 
@@ -385,14 +392,18 @@ func TestTailscaleFixtureNetcheckClosesFailedProbes(t *testing.T) {
 	defer cancel()
 
 	tailscale, err := NewTailscale(TailscaleOption{
-		Name:       "Probes",
-		ControlURL: fixture.Control,
-		StateDir:   "tailscale-networks/probes",
-		Hostname:   "flclash",
-		AuthKey:    authKey,
+		Name:              "Probes",
+		ControlURL:        fixture.Control,
+		StateDir:          "tailscale-networks/probes",
+		Hostname:          "flclash",
+		MagicDNSShortName: new(true),
+		AuthKey:           authKey,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = tailscale.Close() })
+	t.Cleanup(func() {
+		_ = tailscale.Close()
+		tailscaleSessions.forget(tailscale.option.StateDir)
+	})
 	tailscale.Warm()
 	waitTailscaleStatus(t, ctx, tailscale, func(status *TailscaleStatus) bool { return status.State == "Running" })
 	require.EventuallyWithT(t, func(check *assert.CollectT) {

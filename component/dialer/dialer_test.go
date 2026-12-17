@@ -45,6 +45,11 @@ func TestDialIPContextPinsTargetAndKeepsSocketHook(t *testing.T) {
 			t.Fatalf("pinned %s target=%s err=%v", network, got, err)
 		}
 	}
+	for _, network := range []string{"tcp", "udp"} {
+		if conn, err := DialIPBound(t.Context(), network, "127.0.0.2:1053", "fixture", 17); conn != nil || err == nil || errors.Is(err, stop) {
+			t.Fatalf("unsupported routing settings reached the hook: %v", err)
+		}
+	}
 	if _, err := DialIPContext(t.Context(), "tcp", "example.invalid:853"); err == nil || errors.Is(err, stop) {
 		t.Fatal("a non-literal address reached the socket hook")
 	}

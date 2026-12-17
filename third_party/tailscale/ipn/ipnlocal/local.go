@@ -220,6 +220,7 @@ var (
 // into LocalBackend to advance the state machine, and advancing the
 // state machine generates events back out to zero or more components.
 type LocalBackend struct {
+	TailnetResolvers []string
 	// Elements that are thread-safe or constant after construction.
 	ctx         context.Context         // canceled by [LocalBackend.Shutdown]
 	ctxCancel   context.CancelCauseFunc // cancels ctx
@@ -6050,6 +6051,21 @@ func (b *LocalBackend) authReconfigLocked() {
 	disableSubnetsIfPAC := cn.SelfHasCap(tailcfg.NodeAttrDisableSubnetsIfPAC)
 	dohURL, dohURLOK := cn.exitNodeCanProxyDNS(prefs.ExitNodeID())
 	dcfg := cn.dnsConfigForNetmap(prefs, b.keyExpired, cmp.Or(b.goos, runtime.GOOS))
+	if b.TailnetResolvers != nil && dcfg != nil && dcfg.AcceptDNS && !b.keyExpired {
+		for suffix, servers := range nm.DNS.Routes {
+			if fqdn, err := dnsname.ToFQDN(suffix); err == nil && fqdn != "." {
+				dcfg.Routes[fqdn] = slices.Clone(servers)
+			}
+		}
+		if len(b.TailnetResolvers) > 0 {
+			dcfg.DefaultResolvers = nil
+			for _, addr := range b.TailnetResolvers {
+				dcfg.DefaultResolvers = append(dcfg.DefaultResolvers, &dnstype.Resolver{Addr: addr})
+			}
+		} else if len(nm.DNS.Resolvers) > 0 {
+			dcfg.DefaultResolvers = slices.Clone(nm.DNS.Resolvers)
+		}
+	}
 	// If the current node is an app connector, ensure the app connector machine is started
 	b.reconfigAppConnectorLocked(nm.SelfNode, prefs)
 
@@ -7787,6 +7803,10 @@ func (b *LocalBackend) AppConnector() *appc.AppConnector {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.appConnector
+}
+
+func (b *LocalBackend) AllowPeerDNSName(name string) bool {
+	return b.allowExitNodeDNSProxyToServeName(name)
 }
 
 // allowExitNodeDNSProxyToServeName reports whether the Exit Node DNS

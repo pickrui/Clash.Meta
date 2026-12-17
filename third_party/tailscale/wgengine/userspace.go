@@ -226,7 +226,9 @@ type Config struct {
 
 	// ListenPort is the port on which the engine will listen.
 	// If zero, a port is automatically selected.
-	ListenPort uint16
+	ListenPort           uint16
+	DERPOnly             bool
+	LocalEndpointAllowed func(netip.Addr) bool
 
 	// RespondToPing determines whether this engine should internally
 	// reply to ICMP pings, without involving the OS.
@@ -426,24 +428,26 @@ func NewUserspaceEngine(logf logger.Logf, conf Config) (_ Engine, reterr error) 
 		e.RequestStatus()
 	}
 	magicsockOpts := magicsock.Options{
-		EventBus:       e.eventBus,
-		Logf:           logf,
-		Port:           conf.ListenPort,
-		EndpointsFunc:  endpointsFn,
-		DERPActiveFunc: e.RequestStatus,
-		IdleFunc:       e.tundev.IdleDuration,
-		NetMon:         e.netMon,
-		SystemDialer:   conf.Dialer.SystemDial,
-		PacketListener: conf.Dialer.SystemPacketListen,
-		HealthTracker:  e.health,
-		ExtraRootCAs:   conf.ExtraRootCAs,
-		LookupHook:     conf.LookupHook,
-		DERPAppName:    conf.DERPAppName,
-		Metrics:        conf.Metrics,
-		ControlKnobs:   conf.ControlKnobs,
-		PeerByKeyFunc:  e.PeerByKey,
-		ForceDiscoKey:  conf.ForceDiscoKey,
-		OnDERPRecv:     conf.OnDERPRecv,
+		EventBus:             e.eventBus,
+		Logf:                 logf,
+		Port:                 conf.ListenPort,
+		DERPOnly:             conf.DERPOnly,
+		LocalEndpointAllowed: conf.LocalEndpointAllowed,
+		EndpointsFunc:        endpointsFn,
+		DERPActiveFunc:       e.RequestStatus,
+		IdleFunc:             e.tundev.IdleDuration,
+		NetMon:               e.netMon,
+		SystemDialer:         conf.Dialer.SystemDial,
+		PacketListener:       conf.Dialer.SystemPacketListen,
+		HealthTracker:        e.health,
+		ExtraRootCAs:         conf.ExtraRootCAs,
+		LookupHook:           conf.LookupHook,
+		DERPAppName:          conf.DERPAppName,
+		Metrics:              conf.Metrics,
+		ControlKnobs:         conf.ControlKnobs,
+		PeerByKeyFunc:        e.PeerByKey,
+		ForceDiscoKey:        conf.ForceDiscoKey,
+		OnDERPRecv:           conf.OnDERPRecv,
 	}
 	var err error
 	e.magicConn, err = magicsock.NewConn(magicsockOpts)

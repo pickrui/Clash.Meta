@@ -1,7 +1,10 @@
 package outbound
 
 import (
+	"context"
 	"errors"
+	"net"
+	"net/netip"
 
 	C "github.com/metacubex/mihomo/constant"
 )
@@ -18,8 +21,29 @@ var (
 	errTailscaleNeedsLogin = errors.New("tailscale network needs login")
 )
 
+type TailscaleAccess struct {
+	Ticket  string   `json:"ticket,omitempty"`
+	Sources []string `json:"sources"`
+	Ports   []uint16 `json:"ports"`
+	Routes  []string `json:"routes"`
+	Exit    bool     `json:"exit"`
+}
+
+type TailscaleAccessHost struct {
+	DialForward  func(context.Context, string, string) (net.Conn, error)
+	Blocked      []uint16
+	AllowForward func(context.Context, netip.AddrPort, netip.AddrPort, bool) bool
+	Lookup       func(context.Context, string, bool) ([]netip.Addr, error)
+}
+
 // TailscaleStatus is the credential-free view of one outbound's session.
 type TailscaleStatus struct {
+	PeerDNSUnavailable bool             `json:"peerDnsUnavailable,omitempty"`
+	AccessTicket       string           `json:"accessTicket,omitempty"`
+	Access             *TailscaleAccess `json:"access,omitempty"`
+	ApprovedRoutes     []string         `json:"approvedRoutes,omitempty"`
+	ExitApproved       bool             `json:"exitApproved,omitempty"`
+	ListenPort         uint16           `json:"listenPort,omitempty"`
 	// State is an ipn.State name, or TailscaleIdle before the session starts.
 	State          string            `json:"state"`
 	AuthURL        string            `json:"authUrl,omitempty"`

@@ -169,6 +169,8 @@ type Conn struct {
 	idleFunc               func() time.Duration // nil means unknown
 	testOnlyPacketListener nettype.PacketListener
 	packetListener         netx.ListenPacketFunc
+	derpOnly               bool
+	localEndpointAllowed   func(netip.Addr) bool
 	onDERPRecv             func(int, key.NodePublic, []byte) bool // or nil, see Options.OnDERPRecv
 	netMon                 *netmon.Monitor                        // must be non-nil
 	systemDialer           netx.DialFunc                          // or nil
@@ -489,7 +491,9 @@ type Options struct {
 
 	// PacketListener optionally specifies how UDP sockets are opened for
 	// non-Tailscale infrastructure.
-	PacketListener netx.ListenPacketFunc
+	PacketListener       netx.ListenPacketFunc
+	DERPOnly             bool
+	LocalEndpointAllowed func(netip.Addr) bool
 
 	// NetMon is the network monitor to use.
 	// It must be non-nil.
@@ -687,6 +691,9 @@ func NewConn(opts Options) (*Conn, error) {
 	c.idleFunc = opts.IdleFunc
 	c.testOnlyPacketListener = opts.TestOnlyPacketListener
 	c.packetListener = opts.PacketListener
+	c.derpOnly = opts.DERPOnly
+	c.localEndpointAllowed = opts.LocalEndpointAllowed
+	c.onlyTCP443.Store(c.derpOnly)
 	c.onDERPRecv = opts.OnDERPRecv
 
 	// Set up publishers and subscribers. Subscribe calls must return before
@@ -1343,7 +1350,7 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		return
 	}
 	addAddr := func(ipp netip.AddrPort, et tailcfg.EndpointType) {
-		if !ipp.IsValid() || (debugOmitLocalAddresses() && et == tailcfg.EndpointLocal) {
+		if c.derpOnly || !ipp.IsValid() || (et == tailcfg.EndpointLocal && (debugOmitLocalAddresses() || c.localEndpointAllowed != nil && !c.localEndpointAllowed(ipp.Addr()))) {
 			return
 		}
 		if _, ok := already[ipp]; !ok {
@@ -1423,7 +1430,9 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// endpoints if they do actually time out without being rediscovered.
 	// For now, though, rely on a minor LinkChange event causing this to
 	// re-run.
-	eps = c.endpointTracker.update(time.Now(), eps)
+	if c.localEndpointAllowed == nil {
+		eps = c.endpointTracker.update(time.Now(), eps)
+	}
 
 	c.staticEndpoints.All()(func(_ int, ep netip.AddrPort) bool {
 		addAddr(ep, tailcfg.EndpointExplicitConf)
@@ -3770,7 +3779,7 @@ func (c *Conn) bindSocket(ruc *RebindingUDPConn, network string, curPortFate cur
 		return nil
 	}
 
-	if debugAlwaysDERP() {
+	if c.derpOnly || debugAlwaysDERP() {
 		c.logf("disabled %v per TS_DEBUG_ALWAYS_USE_DERP", network)
 		ruc.setConnLocked(newBlockForeverConn(), "", c.bind.BatchSize(), c.controlKnobs)
 		return nil
