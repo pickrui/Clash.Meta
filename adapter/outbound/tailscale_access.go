@@ -159,6 +159,7 @@ func (s *tailscaleSession) accessStatus(owner uint64, st *TailscaleStatus) {
 	if !s.option.DERPOnly {
 		if sock, ok := s.server.Sys().MagicSock.GetOK(); ok {
 			st.ListenPort = sock.LocalPort()
+			st.ListenPort6 = sock.LocalPort6()
 		}
 	}
 	s.access.mu.Lock()
@@ -205,7 +206,7 @@ func (s *tailscaleSession) prepareAccess(req TailscaleAccess, host TailscaleAcce
 	}
 	for _, port := range req.Ports {
 		if port == 0 || port == 46152 || stunReservedPort(s, port) || g.ports[port] ||
-			port != 53 && (slices.Contains(host.Blocked, port) || host.PortReserved != nil && host.PortReserved(port)) {
+			port != 53 && (host.AllowService == nil || slices.Contains(host.Blocked, port) || host.PortReserved != nil && host.PortReserved(port)) {
 			return nil, errAccessDenied
 		}
 		for _, a := range self.Addresses().All() {

@@ -287,24 +287,24 @@ func (q *Parsed) decode6(b []byte) {
 	q.Src = withIP(q.Src, srcIP)
 	q.Dst = withIP(q.Dst, dstIP)
 
-	// The IP subprotocol normally begins right after the 40-byte IPv6
-	// header. The one extension header we parse is the Fragment header
-	// (Next Header 44): a host source-fragmenting a datagram larger than
-	// the tun MTU emits these, and RFC 8200 section 4.5 requires the
-	// receiver to reassemble them, so we must let them through. For the
-	// first fragment we step over the fragment header and read the real
-	// sub-protocol's ports exactly as decode4 does; later fragments are
-	// marked ipproto.Fragment and passed through by the filter.
-	//
-	// We still don't parse any other extension headers (hop-by-hop,
-	// routing, destination options) or IPSec headers (AH/ESP), nor a
-	// Fragment header that isn't the base header's immediate Next Header.
-	// Those get marked Unknown and dropped.
 	q.subofs = 40
-	if q.IPProto == ip6FragHeader {
-		if !q.decode6Fragment(b) {
+	if q.IPProto == 0 || q.IPProto == 43 || q.IPProto == 60 || (q.IPProto == ip6FragHeader && len(b) > 40 && b[40] == 60) {
+		chain, ok := ParseIPv6Chain(b[:q.length])
+		if !ok {
+			q.IPProto = unknown
 			return
 		}
+		if chain.Transport == 0 {
+			q.subofs = chain.Fragment + 8
+			q.IPProto = unknown
+			if binary.BigEndian.Uint16(b[chain.Fragment+2:])>>3 >= minFragBlks {
+				q.IPProto = ipproto.Fragment
+			}
+			return
+		}
+		q.subofs, q.IPProto = chain.Transport, chain.Protocol
+	} else if q.IPProto == ip6FragHeader && !q.decode6Fragment(b) {
+		return
 	}
 	sub := b[q.subofs:]
 	sub = sub[:len(sub):len(sub)] // help the compiler do bounds check elimination
@@ -589,4 +589,124 @@ func withIP(ap netip.AddrPort, ip netip.Addr) netip.AddrPort {
 
 func withPort(ap netip.AddrPort, port uint16) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr(), port)
+}
+
+// IPv6Chain describes the offsets needed by the filter and the raw packet reassembler.
+type IPv6Chain struct {
+	Fragment, Transport int
+	Protocol            ipproto.Proto
+}
+
+func validIPv6Options(b []byte, hop bool) bool {
+	alert := false
+	for i := 2; i < len(b); {
+		kind := b[i]
+		if kind == 0 {
+			i++
+			continue
+		}
+		if i+2 > len(b) {
+			return false
+		}
+		end := i + 2 + int(b[i+1])
+		if end > len(b) {
+			return false
+		}
+		switch kind {
+		case 1:
+			for _, v := range b[i+2 : end] {
+				if v != 0 {
+					return false
+				}
+			}
+		case 5:
+			if !hop || alert || i%2 != 0 || b[i+1] != 2 {
+				return false
+			}
+			alert = true
+		default:
+			if kind&0xc0 != 0 {
+				return false
+			}
+		}
+		i = end
+	}
+	return true
+}
+
+// ParseIPv6Chain accepts ordered, safely skippable headers. A later fragment
+// cannot reveal its final transport until fragment zero supplies the headers.
+func ParseIPv6Chain(b []byte) (c IPv6Chain, ok bool) {
+	if len(b) < 40 || b[0]>>4 != 6 || len(b) != 40+int(binary.BigEndian.Uint16(b[4:])) || len(b) == 40 {
+		return
+	}
+	next, pos := b[6], 40
+	var routing, final bool
+	for n := 0; n <= 5; n++ {
+		switch next {
+		case 6, 17:
+			if len(b)-pos < 8 {
+				return
+			}
+			if next == 6 {
+				if len(b)-pos < 20 {
+					return
+				}
+				size := int(b[pos+12]>>4) * 4
+				if size < 20 || size > len(b)-pos {
+					return
+				}
+			} else if binary.BigEndian.Uint16(b[pos+4:]) < 8 {
+				return
+			}
+			c.Transport, c.Protocol = pos, ipproto.Proto(next)
+			return c, true
+		case 44:
+			if c.Fragment != 0 || final || pos+8 >= len(b) {
+				return
+			}
+			c.Fragment = pos
+			field := binary.BigEndian.Uint16(b[pos+2:])
+			next = b[pos]
+			if b[pos+1] != 0 || field&6 != 0 || (next != 6 && next != 17 && next != 60) ||
+				field&1 != 0 && (len(b)-pos-8)%8 != 0 || int(field&0xfff8)+len(b)-48 > 65535 {
+				return
+			}
+			pos += 8
+			if field&0xfff8 != 0 {
+				return c, true
+			}
+		case 0, 43, 60:
+			if pos+8 > len(b) || final {
+				return
+			}
+			end := pos + (int(b[pos+1])+1)*8
+			if end > len(b) {
+				return
+			}
+			switch next {
+			case 0:
+				if pos != 40 || !validIPv6Options(b[pos:end], true) {
+					return
+				}
+			case 43:
+				if routing || c.Fragment != 0 || b[pos+3] != 0 {
+					return
+				}
+				routing = true
+			case 60:
+				if !validIPv6Options(b[pos:end], false) {
+					return
+				}
+				final = b[pos] != 43 && b[pos] != 44
+				if !final && (routing || c.Fragment != 0) {
+					return
+				}
+			}
+			next, pos = b[pos], end
+		default:
+			return
+		}
+	}
+	return
 }

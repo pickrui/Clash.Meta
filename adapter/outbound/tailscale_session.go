@@ -246,13 +246,14 @@ type tailscaleSession struct {
 	backendInitCh   chan struct{}
 	backendInitErr  error
 
-	access        sessionAccess
-	exitMu        sync.Mutex
-	activeExit    tailcfg.StableNodeID
-	firstDial     sync.Once
-	peers         atomic.Pointer[peerIndex]
-	routes        atomic.Pointer[tailnet.Routes]
-	refreshRoutes chan struct{}
+	access            sessionAccess
+	ordinaryFragments peerFragments
+	exitMu            sync.Mutex
+	activeExit        tailcfg.StableNodeID
+	firstDial         sync.Once
+	peers             atomic.Pointer[peerIndex]
+	routes            atomic.Pointer[tailnet.Routes]
+	refreshRoutes     chan struct{}
 }
 
 func newTailscaleSession(option TailscaleOption, key, authKey string, newServer func(string) *tsnet.Server) *tailscaleSession {
@@ -647,7 +648,6 @@ func tailnetRoutes(status *ipnstate.Status, acceptRoutes, shortNamesEnabled bool
 	addrs := append([]netip.Addr(nil), status.TailscaleIPs...)
 	var subnets []netip.Prefix
 	shortNames := map[string]int{}
-	localNames := map[string]bool{}
 	localSuffix := tailscaleMagicDNSSuffix(status)
 	for _, peer := range status.Peer {
 		addrs = append(addrs, peer.TailscaleIPs...)
@@ -659,10 +659,7 @@ func tailnetRoutes(status *ipnstate.Status, acceptRoutes, shortNamesEnabled bool
 			continue
 		}
 		names = append(names, name)
-		if short, suffix, ok := strings.Cut(name, "."); ok && short != "" {
-			if suffix != "" && suffix == localSuffix {
-				localNames[short] = true
-			}
+		if short, suffix, ok := strings.Cut(name, "."); ok && short != "" && suffix != "" && suffix == localSuffix {
 			shortNames[short]++
 		}
 	}
@@ -676,14 +673,13 @@ func tailnetRoutes(status *ipnstate.Status, acceptRoutes, shortNamesEnabled bool
 		name := tailnet.NormalizeName(rec.Name)
 		names = append(names, name)
 		if short, domain, ok := strings.Cut(name, "."); ok && short != "" && domain != "" && domain == localSuffix {
-			localNames[short] = true
 			if shortNames[short] == 0 {
 				shortNames[short] = 1
 			}
 		}
 	}
 	for short, count := range shortNames {
-		if count == 1 && localNames[short] && shortNamesEnabled {
+		if count == 1 && shortNamesEnabled {
 			names = append(names, short)
 		}
 	}

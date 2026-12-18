@@ -9,12 +9,12 @@ package gro
 import (
 	"bytes"
 
-	"github.com/metacubex/tailscale-wireguard-go/tun"
 	"github.com/metacubex/gvisor/pkg/buffer"
 	"github.com/metacubex/gvisor/pkg/tcpip"
 	"github.com/metacubex/gvisor/pkg/tcpip/header"
 	"github.com/metacubex/gvisor/pkg/tcpip/header/parse"
 	"github.com/metacubex/gvisor/pkg/tcpip/stack"
+	"github.com/metacubex/tailscale-wireguard-go/tun"
 	"github.com/metacubex/tailscale/net/packet"
 	"github.com/metacubex/tailscale/types/ipproto"
 )
@@ -60,7 +60,13 @@ func RXChecksumOffload(p *packet.Parsed) *stack.PacketBuffer {
 		}
 		csumStart = header.IPv6FixedHeaderSize
 		pn = header.IPv6ProtocolNumber
-		if p.IPProto != ipproto.ICMPv6 && p.IPProto != ipproto.TCP && p.IPProto != ipproto.UDP {
+		if (p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP) && buf[6] != byte(p.IPProto) {
+			chain, ok := packet.ParseIPv6Chain(buf)
+			if !ok || chain.Protocol != p.IPProto || chain.Fragment != 0 && buf[chain.Fragment+3]&1 != 0 {
+				return nil
+			}
+			csumStart = chain.Transport
+		} else if p.IPProto != ipproto.ICMPv6 && p.IPProto != ipproto.TCP && p.IPProto != ipproto.UDP {
 			// buf could have extension headers before a UDP or TCP header, but
 			// packet.Parsed.IPProto will be set to the ext header type, so we
 			// have to look deeper. We are still responsible for validating the

@@ -207,8 +207,10 @@ func TestBuildTailnetRoutes(t *testing.T) {
 	for _, host := range []string{"nas", "nas.tail1234.ts.net", "printer.tail1234.ts.net", "tail1234.ts.net", "office.shared.ts.net"} {
 		require.True(t, routes.MatchHost(host), host)
 	}
-	// Two peers share the short name, so it stays ambiguous.
-	require.False(t, routes.MatchHost("office"))
+	require.True(t, routes.MatchHost("office"))
+	status.Peer[key.NewNode().Public()] = testPeer("OFFICE.tail1234.ts.net.", true)
+	require.False(t, tailnetRoutes(status, true, true, tailcfg.DNSConfig{}).MatchHost("office"))
+	require.False(t, tailnetRoutes(status, true, false, tailcfg.DNSConfig{}).MatchHost("nas"))
 	for _, addr := range []string{"100.64.0.2", "fd7a:115c:a1e0::2", "100.64.0.3", "100.64.0.4"} {
 		require.True(t, routes.MatchAddr(netip.MustParseAddr(addr)), addr)
 	}

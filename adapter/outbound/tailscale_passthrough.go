@@ -11,6 +11,7 @@ package outbound
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -46,14 +47,21 @@ type peerLease struct {
 	initial   uint32
 }
 type peerAccess struct {
-	epoch, network uint64
-	ports          map[uint16]bool
-	incoming       chan []byte
-	outgoing       chan peerReply
+	epoch, network                   uint64
+	ports                            map[uint16]bool
+	inboundFragments, replyFragments peerFragments
+	incoming                         chan peerInput
+	outgoing                         chan peerReply
 }
+type peerInput struct {
+	reply  *peerLease
+	packet []byte
+	stamp  fragmentScope
+}
+
 type peerReply struct {
-	bytes []byte
-	valid func() bool
+	frames [][]byte
+	valid  func() bool
 }
 
 var peerNetwork atomic.Uint64
@@ -123,7 +131,7 @@ func (g *accessGrant) preparePassthrough() error {
 	if err != nil {
 		return err
 	}
-	raw := &peerAccess{ports: ports, network: peerNetwork.Load(), incoming: make(chan []byte, 64), outgoing: make(chan peerReply, 64)}
+	raw := &peerAccess{ports: ports, network: peerNetwork.Load(), incoming: make(chan peerInput, 64), outgoing: make(chan peerReply, 64)}
 	for port := range g.ports {
 		if !raw.selected(ipproto.UDP, port) {
 			continue
@@ -174,10 +182,17 @@ func (g *accessGrant) startPassthrough(s *tailscaleSession) bool {
 			case <-g.ctx.Done():
 				return
 			case b := <-r.incoming:
-				s.deliverPeer(g, b)
+				if b.reply != nil {
+					retryPeerReply(b.reply, b.packet)
+				} else if b.stamp.acl == nil || s.fragmentCurrent(g, b.stamp) {
+					s.deliverPeer(g, b.packet)
+				}
 			case reply := <-r.outgoing:
-				if reply.valid() {
-					s.server.Sys().Tun.Get().SendPeerReply(reply.bytes, reply.valid)
+				for _, packet := range reply.frames {
+					if !reply.valid() {
+						break
+					}
+					s.server.Sys().Tun.Get().SendPeerReply(packet, reply.valid)
 				}
 			}
 		}
@@ -190,6 +205,8 @@ func (g *accessGrant) stop() {
 	if g.raw == nil {
 		return
 	}
+	g.raw.inboundFragments.reset()
+	g.raw.replyFragments.reset()
 	peerFlows.Lock()
 	defer peerFlows.Unlock()
 	for key, owner := range peerFlows.owners {
@@ -211,7 +228,10 @@ func (l *peerLease) retire(now time.Time) {
 }
 
 func (l *peerLease) expired(now time.Time) bool {
-	if !now.Before(l.expires) && l.flow != nil && (l.delivered || l.pending > 0) {
+	if now.Before(l.expires) {
+		return false
+	}
+	if f := l.flow; f != nil && (l.pending > 0 || l.delivered && (f.g == nil || f.g.raw == nil || f.g.raw.network != peerNetwork.Load() || f.g.ctx.Err() != nil || !serviceEpochCurrent(f))) {
 		l.retire(l.expires)
 	}
 	return !now.Before(l.expires)
@@ -241,21 +261,93 @@ func (l *peerLease) touch(p peerPacket, now time.Time, incoming bool) {
 	l.expires = now.Add(ttl)
 }
 
-func (s *tailscaleSession) receivePeerPacket(b []byte) bool {
+func (s *tailscaleSession) fragmentState(g *accessGrant, peer netip.Addr) (fragmentScope, bool) {
+	if g == nil || g.raw == nil || g.ctx.Err() != nil || g.raw.network != peerNetwork.Load() || s.access.current.Load() != g ||
+		g.sources[peer] == nil || !g.owns(s.localNode()) {
+		return fragmentScope{}, false
+	}
+	node, owner := s.server.IngressBackend().IngressPeer(peer)
+	if owner != g.sources[peer] || !validNode(node) {
+		return fragmentScope{}, false
+	}
+	acl := s.server.Sys().Engine.Get().GetFilter()
+	if acl == nil || acl.ShieldsUp() {
+		return fragmentScope{}, false
+	}
+	epoch, version, ok := g.host.ForwardVersion()
+	return fragmentScope{epoch: epoch, version: version, acl: acl, owner: owner, network: g.raw.network}, ok
+}
+
+func (s *tailscaleSession) fragmentCurrent(g *accessGrant, stamp fragmentScope) bool {
+	epoch, version, ok := g.host.ForwardVersion()
+	return ok && s.access.current.Load() == g && g.ctx.Err() == nil && stamp.network == peerNetwork.Load() &&
+		stamp.network == g.raw.network && stamp.epoch == epoch && stamp.version == version &&
+		stamp.acl == s.server.Sys().Engine.Get().GetFilter()
+}
+
+func (s *tailscaleSession) receivePeerPacket(p *packet.Parsed) bool {
 	g := s.access.current.Load()
-	if g == nil || g.raw == nil {
-		return false
-	}
-	var p packet.Parsed
-	p.Decode(b)
-	if !g.ports[p.Dst.Port()] || !g.raw.selected(p.IPProto, p.Dst.Port()) {
-		return false
-	}
-	if len(b) <= peerMTU && g.raw.network == peerNetwork.Load() && g.sources[p.Src.Addr().Unmap()] != nil {
-		select {
-		case g.raw.incoming <- bytes.Clone(b):
-		default:
+	b := p.Buffer()
+	var stamp fragmentScope
+	frag, fragmented := decodePeerFragment(b)
+	if fragmented && (frag.proto == ipproto.UDP || frag.proto == ipproto.TCP || frag.key.src.Is6() && frag.proto == 60) {
+		// The WireGuard hook already filtered each fragment. Pass a complete packet
+		// to GRO so it verifies the transport checksum at the correct offset.
+		raw := g != nil && g.raw != nil && g.sources[frag.key.src] != nil && g.raw.network == peerNetwork.Load()
+		if !raw && frag.key.src.Is4() {
+			return false
 		}
+		if !hasNodeIP(s.localNode(), frag.key.dst) {
+			return false
+		}
+		if raw {
+			var admitted bool
+			stamp, admitted = s.fragmentState(g, frag.key.src)
+			if frag.offset == 0 && g.ports[p.Dst.Port()] && g.raw.selected(p.IPProto, p.Dst.Port()) {
+				admitted = admitted && !(p.IPProto == ipproto.UDP && p.Src.Port() == 53) && s.inbound(p.Src, p.Dst, p.IPProto) != nil
+			}
+			b, _ = g.raw.inboundFragments.push(frag, stamp, admitted, time.Now())
+		} else {
+			node, owner := s.server.IngressBackend().IngressPeer(frag.key.src)
+			if owner == nil || !validNode(node) {
+				return false
+			}
+			scope := fragmentScope{owner: owner, acl: s.server.Sys().Engine.Get().GetFilter(), network: peerNetwork.Load()}
+			b, _ = s.ordinaryFragments.push(frag, scope, scope.acl != nil, time.Now())
+		}
+		if b == nil {
+			return true
+		}
+		p.Decode(b)
+		if !raw {
+			return false
+		}
+	}
+	if g == nil || g.raw == nil || !g.ports[p.Dst.Port()] || !g.raw.selected(p.IPProto, p.Dst.Port()) {
+		if !fragmented && len(b) >= 40 && b[0]>>4 == 6 && (p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP) && b[6] != byte(p.IPProto) {
+			clean := normalizePeerIP(b)
+			if clean == nil {
+				return true
+			}
+			p.Decode(clean)
+		}
+		return false
+	}
+	if g.raw.network != peerNetwork.Load() || g.sources[p.Src.Addr().Unmap()] == nil {
+		return true
+	}
+	if !fragmented {
+		if clean := normalizePeerIP(b); clean == nil {
+			return true
+		} else if len(clean) == len(b) {
+			b = bytes.Clone(b)
+		} else {
+			b = clean
+		}
+	}
+	select {
+	case g.raw.incoming <- peerInput{packet: b, stamp: stamp}:
+	default:
 	}
 	return true
 }
@@ -285,6 +377,12 @@ func (s *tailscaleSession) deliverPeer(g *accessGrant, b []byte) {
 		previous = lease.flow
 	}
 	peerFlows.Unlock()
+	if previous != nil && previous.g == g && previous.dst == p.dst && !serviceCurrent(previous) {
+		previous = refreshPeerService(key, lease, previous)
+		if previous == nil {
+			return
+		}
+	}
 	if previous != nil && previous.g == g && previous.dst == p.dst && !p.syn() && serviceCurrent(previous) {
 		f = previous
 	} else {
@@ -333,8 +431,11 @@ func reservePeer(key peerTuple, f *accessFlow, p peerPacket, local netip.Addr, m
 		if l.flow == nil || l.flow.g != f.g || l.flow.dst != f.dst || l.local != local {
 			return 0
 		}
-		if l.flow.version != f.version || l.flow.epoch != f.epoch || p.syn() && (p.sequence != l.initial || mss != l.mss) {
+		if l.flow.version != f.version || l.flow.epoch != f.epoch {
 			l.retire(now)
+			return 0
+		}
+		if p.syn() && (p.sequence != l.initial || mss != l.mss) {
 			return 0
 		}
 	} else {
@@ -365,13 +466,74 @@ func reservePeer(key peerTuple, f *accessFlow, p peerPacket, local netip.Addr, m
 	return l.token
 }
 
+func refreshPeerService(key peerTuple, l *peerLease, old *accessFlow) *accessFlow {
+	g := old.g
+	epoch, version, running := g.host.ForwardVersion()
+	var next *accessFlow
+	if running && epoch == old.epoch && g.raw.network == peerNetwork.Load() {
+		next = old.s.inbound(old.src, old.dst, old.proto)
+		if next != nil && next.g == g && next.local && !next.peerDNS {
+			next.epoch, next.version = epoch, version
+			ctx, cancel := context.WithTimeout(g.ctx, 2*time.Second)
+			allowed := g.host.AllowService(ctx, next.src, next.dst, next.proto == ipproto.UDP)
+			cancel()
+			if !allowed || !peerPathCurrent(next, l.local) || !serviceEpochCurrent(next) {
+				next = nil
+			} else if !serviceCurrent(next) {
+				return nil
+			}
+		} else {
+			next = nil
+		}
+	}
+	peerFlows.Lock()
+	defer peerFlows.Unlock()
+	if peerFlows.active[key] != l || l.flow != old || !time.Now().Before(l.expires) {
+		return nil
+	}
+	if next == nil {
+		l.retire(time.Now())
+		return nil
+	}
+	l.flow = next
+	return next
+}
+
+func retryPeerReply(l *peerLease, b []byte) {
+	p, ok := parsePeerPacket(b)
+	if !ok {
+		return
+	}
+	key := peerTuple{peerService{p.dst.Addr(), p.src.Port(), p.proto}, p.dst.Port()}
+	peerFlows.Lock()
+	f := l.flow
+	active := peerFlows.active[key] == l && f != nil && time.Now().Before(l.expires)
+	peerFlows.Unlock()
+	if !active {
+		return
+	}
+	if !serviceCurrent(f) && refreshPeerService(key, l, f) == nil {
+		return
+	}
+	tailnetTunPacket(f.g.raw.epoch, 0, b, false)
+}
+
+func serviceEpochCurrent(f *accessFlow) bool {
+	epoch, _, running := f.g.host.ForwardVersion()
+	return running && epoch == f.epoch
+}
+
 func serviceCurrent(f *accessFlow) bool {
 	epoch, version, running := f.g.host.ForwardVersion()
 	return running && epoch == f.epoch && version == f.version
 }
 
 func currentPeer(f *accessFlow, local netip.Addr) bool {
-	if f.g.raw.network != peerNetwork.Load() || !serviceCurrent(f) || !f.permitted() {
+	return serviceCurrent(f) && peerPathCurrent(f, local)
+}
+
+func peerPathCurrent(f *accessFlow, local netip.Addr) bool {
+	if f.g.raw.network != peerNetwork.Load() || !f.permitted() {
 		return false
 	}
 	addr, epoch := f.g.host.Tun.Target(f.src.Addr(), f.dst.Port(), f.src.Port())
@@ -390,6 +552,20 @@ func currentPeer(f *accessFlow, local netip.Addr) bool {
 
 // Token zero denotes a system reply. A stale reply is consumed even after the grant is gone.
 func TailscaleTunPacket(epoch, token uint64, b []byte) bool {
+	return tailnetTunPacket(epoch, token, b, true)
+}
+func TailscaleTunRecheck(epoch, token uint64, b []byte) bool {
+	return token != 0 && tailnetTunPacket(epoch, token, b, false)
+}
+func tailnetTunPacket(epoch, token uint64, b []byte, reserve bool) bool {
+	if token == 0 {
+		if frag, fragmented := decodePeerFragment(b); fragmented {
+			return systemPeerFragment(epoch, frag)
+		}
+		if clean := normalizePeerIP(b); clean != nil {
+			b = clean
+		}
+	}
 	p, ok := parsePeerPacket(b)
 	if !ok {
 		if token != 0 {
@@ -426,6 +602,14 @@ func TailscaleTunPacket(epoch, token uint64, b []byte) bool {
 	}
 	f := l.flow
 	peerFlows.Unlock()
+	if reserve && token == 0 && f != nil && f.g.raw.epoch == epoch && !p.syn() && !serviceCurrent(f) {
+		// The TUN callback must never wait for a policy request back into the host.
+		select {
+		case f.g.raw.incoming <- peerInput{reply: l, packet: bytes.Clone(b)}:
+		default:
+		}
+		return true
+	}
 	if f == nil || f.g.raw.epoch != epoch || !currentPeer(f, l.local) || token == 0 && p.syn() {
 		return token == 0
 	}
@@ -435,7 +619,9 @@ func TailscaleTunPacket(epoch, token uint64, b []byte) bool {
 		return token == 0
 	}
 	if token != 0 {
-		l.pending++
+		if reserve {
+			l.pending++
+		}
 		peerFlows.Unlock()
 		return true
 	}
@@ -455,12 +641,9 @@ func TailscaleTunPacket(epoch, token uint64, b []byte) bool {
 		peerFlows.Unlock()
 		return active && currentPeer(f, l.local)
 	}
-	for _, out := range replies {
-		select {
-		case f.g.raw.outgoing <- peerReply{out, valid}:
-		default:
-			return true
-		}
+	select {
+	case f.g.raw.outgoing <- peerReply{frames: replies, valid: valid}:
+	default:
 	}
 	return true
 }
@@ -491,4 +674,73 @@ func TailscaleTunResult(token uint64, b []byte, written bool) {
 	if early != nil {
 		TailscaleTunPacket(epoch, 0, early)
 	}
+}
+
+// Only the first fragment proves port ownership. An early continuation cannot
+// claim normal traffic, and the ordinary reassembler never promotes it to a reply.
+func systemPeerFragment(epoch uint64, frag peerFragment) bool {
+	var src, dst uint16
+	first := frag.offset == 0
+	if first && len(frag.payload) >= frag.skip+4 {
+		src = binary.BigEndian.Uint16(frag.payload[frag.skip:])
+		dst = binary.BigEndian.Uint16(frag.payload[frag.skip+2:])
+	}
+	var candidate *accessFlow
+	var matched, ambiguous bool
+	now := time.Now()
+	peerFlows.Lock()
+	for key, l := range peerFlows.active {
+		if key.addr != frag.key.dst || l.local != frag.key.src || (key.proto != frag.transport && !(frag.key.src.Is6() && frag.transport == 60 && !first)) || (!l.delivered && l.pending == 0) {
+			continue
+		}
+		if l.expired(now) {
+			delete(peerFlows.active, key)
+			continue
+		}
+		exact := first && key.port == src && key.remote == dst
+		if exact {
+			matched = true
+		}
+		if l.flow == nil || l.flow.g.raw.epoch != epoch {
+			if exact {
+				peerFlows.Unlock()
+				return true
+			}
+			continue
+		}
+		if exact {
+			candidate = l.flow
+			ambiguous = false
+			break
+		}
+		if candidate != nil && candidate.g != l.flow.g {
+			ambiguous = true
+		}
+		candidate = l.flow
+	}
+	peerFlows.Unlock()
+	if candidate == nil || ambiguous {
+		return matched
+	}
+	g := candidate.g
+	stamp, admitted := candidate.s.fragmentState(g, frag.key.dst)
+	if first {
+		admitted = admitted && matched && stamp.epoch == candidate.epoch && peerPathCurrent(candidate, frag.key.src)
+	}
+	b, handled := g.raw.replyFragments.push(frag, stamp, admitted, now)
+	if b == nil {
+		return matched || handled
+	}
+	p, ok := parsePeerPacket(b)
+	if !ok || !p.checksumValid(b) || !candidate.s.fragmentCurrent(g, stamp) {
+		return true
+	}
+	peerFlows.Lock()
+	lease := peerFlows.active[peerTuple{peerService{p.dst.Addr(), p.src.Port(), p.proto}, p.dst.Port()}]
+	same := lease != nil && lease.flow != nil && lease.flow.g == g && lease.local == p.src.Addr()
+	peerFlows.Unlock()
+	if same {
+		TailscaleTunPacket(epoch, 0, b)
+	}
+	return true
 }

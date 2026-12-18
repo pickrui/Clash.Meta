@@ -730,7 +730,14 @@ func (t *Tailscale) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	if metadata.DstIP.Is6() {
 		src = v6
 	}
-	pc, err := session.server.ListenPacket("udp", net.JoinHostPort(src.String(), "0"))
+	port := metadata.SrcPort
+	var pc net.PacketConn
+	if port != 0 && port == metadata.DstPort && port != 53 && port != 46152 && !isTailscaleListener(port) {
+		pc, err = session.server.ListenPacket("udp", netip.AddrPortFrom(src, port).String())
+	}
+	if pc == nil || err != nil {
+		pc, err = session.server.ListenPacket("udp", netip.AddrPortFrom(src, 0).String())
+	}
 	if err != nil {
 		return nil, err
 	}

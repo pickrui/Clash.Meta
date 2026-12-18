@@ -57,6 +57,7 @@ type TailscaleStatus struct {
 	ApprovedRoutes       []string         `json:"approvedRoutes,omitempty"`
 	ExitApproved         bool             `json:"exitApproved,omitempty"`
 	ListenPort           uint16           `json:"listenPort,omitempty"`
+	ListenPort6          uint16           `json:"listenPort6,omitempty"`
 	// State is an ipn.State name, or TailscaleIdle before the session starts.
 	State          string            `json:"state"`
 	AuthURL        string            `json:"authUrl,omitempty"`

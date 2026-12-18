@@ -187,6 +187,7 @@ import (
 	"github.com/metacubex/tailscale/net/netmon"
 	"github.com/metacubex/tailscale/net/netutil"
 	"github.com/metacubex/tailscale/net/netx"
+	"github.com/metacubex/tailscale/net/packet"
 	"github.com/metacubex/tailscale/net/proxymux"
 	"github.com/metacubex/tailscale/net/socks5"
 	"github.com/metacubex/tailscale/net/tsdial"
@@ -305,7 +306,7 @@ type Server struct {
 	DERPOnly             bool
 	LocalEndpointAllowed func(netip.Addr) bool
 	RestrictIngress      bool
-	PeerIngress          func([]byte) bool
+	PeerIngress          func(*packet.Parsed) bool
 	TailnetResolvers     []string
 
 	// SystemDialer optionally specifies how tsnet dials non-Tailscale

@@ -14,10 +14,11 @@ import (
 	"net/netip"
 
 	"github.com/metacubex/tailscale-wireguard-go/tun"
+	"github.com/metacubex/tailscale/net/tstun"
 	"github.com/metacubex/tailscale/types/ipproto"
 )
 
-const peerMTU = 1280
+var peerMTU = min(1280, int(tstun.DefaultTUNMTU()))
 
 type peerPacket struct {
 	sequence uint32
@@ -97,21 +98,19 @@ func (p peerPacket) transportCheck(b []byte) uint16 {
 	return packetCheck(packetSum(uint32(p.proto)+uint32(len(b)-p.header), b[p.header-2*p.src.Addr().BitLen()/8:]))
 }
 
-func (p peerPacket) rewrite(b []byte, local netip.Addr, incoming bool) []byte {
-	if len(b) > peerMTU || local.BitLen() != p.src.Addr().BitLen() {
-		return nil
+func (p peerPacket) checksumValid(b []byte) bool {
+	if p.header == 20 && packetCheck(packetSum(0, b[:20])) != 0 {
+		return false
 	}
-	if incoming {
-		if p.header == 20 && packetCheck(packetSum(0, b[:20])) != 0 {
-			return nil
-		}
-		if p.proto == ipproto.UDP && binary.BigEndian.Uint16(b[p.header+6:]) == 0 {
-			if p.header != 20 {
-				return nil
-			}
-		} else if p.transportCheck(b) != 0 {
-			return nil
-		}
+	if p.proto == ipproto.UDP && binary.BigEndian.Uint16(b[p.header+6:]) == 0 {
+		return p.header == 20
+	}
+	return p.transportCheck(b) == 0
+}
+
+func (p peerPacket) rewrite(b []byte, local netip.Addr, incoming bool) []byte {
+	if peerMTU < 128 || local.BitLen() != p.src.Addr().BitLen() || incoming && !p.checksumValid(b) {
+		return nil
 	}
 	out := bytes.Clone(b)
 	idx := p.header - local.BitLen()/8
@@ -141,13 +140,18 @@ func (p peerPacket) rewrite(b []byte, local netip.Addr, incoming bool) []byte {
 			}
 		}
 	}
-	clear(seg[check : check+2])
-	value := p.transportCheck(out)
+	p.writeChecksum(out, check)
+	return out
+}
+
+func (p peerPacket) writeChecksum(b []byte, offset int) {
+	field := b[p.header+offset:][:2]
+	clear(field)
+	value := p.transportCheck(b)
 	if p.proto == ipproto.UDP && value == 0 {
 		value = 65535
 	}
-	binary.BigEndian.PutUint16(seg[check:], value)
-	return out
+	binary.BigEndian.PutUint16(field, value)
 }
 
 func tcpMSSOption(seg []byte) int {
@@ -193,6 +197,12 @@ func (p peerPacket) replies(b []byte, local netip.Addr, mss int) [][]byte {
 	if len(b) <= limit {
 		if out := p.rewrite(b, local, false); out != nil {
 			return [][]byte{out}
+		}
+		return nil
+	}
+	if p.proto == ipproto.UDP {
+		if out := p.rewrite(b, local, false); out != nil {
+			return fragmentPeerIP(out, limit)
 		}
 		return nil
 	}

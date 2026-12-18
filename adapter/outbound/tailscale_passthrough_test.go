@@ -29,6 +29,7 @@ import (
 	"github.com/metacubex/gvisor/pkg/tcpip/stack"
 	"github.com/metacubex/gvisor/pkg/tcpip/transport/tcp"
 	"github.com/metacubex/gvisor/pkg/tcpip/transport/udp"
+	"github.com/metacubex/gvisor/pkg/waiter"
 	"github.com/metacubex/tailscale/types/ipproto"
 	"github.com/stretchr/testify/require"
 )
@@ -160,7 +161,8 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 	require.Len(t, a.Self.Addresses, 2)
 	remote, err := guest.currentSession().server.Netstack(ctx)
 	require.NoError(t, err)
-	tun := channel.New(128, 1280, "")
+	const systemMTU = 1500
+	tun := channel.New(128, systemMTU, "")
 	sys := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol}})
 	require.Nil(t, sys.CreateNIC(1, tun))
 	defer sys.Close()
@@ -175,13 +177,17 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 	var block atomic.Bool
 	var revision atomic.Uint64
 	var last atomic.Pointer[[]byte]
-	var held atomic.Pointer[peerReply]
+	type delayed struct {
+		bytes []byte
+		valid func() bool
+	}
+	var held atomic.Pointer[delayed]
 	var hold atomic.Bool
 	var rejected atomic.Bool
 	var injected atomic.Int32
 	var earlyCount atomic.Int32
 	answered := make(chan struct{}, 1)
-	var rejectedSyn, rejectedUDP atomic.Bool
+	var rejectedSyn, rejectedUDP, moveDuringCheck atomic.Bool
 	hostAPI := TailscaleAccessHost{
 		ForwardVersion: func() (uint64, uint64, bool) { return 1, revision.Load(), true },
 		AllowService: func(_ context.Context, src, dst netip.AddrPort, udp bool) bool {
@@ -196,12 +202,15 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 				}
 				return false
 			}
+			if udp && dst.Port() == 65535 && moveDuringCheck.Swap(false) {
+				revision.Add(1)
+			}
 			observed.Add(1)
 			return src.Addr() != dst.Addr() && dst.Port() != 0
 		},
 		Tun: &TailscaleTun{Target: target, Deliver: func(id, token uint64, pkt []byte) bool {
 			if hold.Load() {
-				held.Store(&peerReply{bytes: pkt, valid: func() bool { return TailscaleTunPacket(id, token, pkt) }})
+				held.Store(&delayed{bytes: pkt, valid: func() bool { return TailscaleTunPacket(id, token, pkt) }})
 				return true
 			}
 			if !TailscaleTunPacket(id, token, pkt) {
@@ -209,17 +218,25 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 			}
 			part, _ := parsePeerPacket(pkt)
 			early := part.proto == ipproto.UDP && part.dst.Port() == 55000
-			if !early {
-				TailscaleTunResult(token, pkt, true)
+			frames := fragmentPeerIP(pkt, systemMTU)
+			if len(frames) == 0 {
+				TailscaleTunResult(token, pkt, false)
+				return false
 			}
-			injected.Add(1)
 			proto := ipv4.ProtocolNumber
 			if pkt[0]>>4 == 6 {
 				proto = ipv6.ProtocolNumber
 			}
-			p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(pkt)})
-			tun.InjectInbound(proto, p)
-			p.DecRef()
+			for i := len(frames) - 1; i >= 0; i-- {
+				if !TailscaleTunRecheck(id, token, pkt) {
+					TailscaleTunResult(token, pkt, false)
+					return false
+				}
+				p := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frames[i])})
+				tun.InjectInbound(proto, p)
+				p.DecRef()
+			}
+			injected.Add(1)
 			if early {
 				select {
 				case <-answered:
@@ -227,8 +244,8 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 				case <-time.After(3 * time.Second):
 					rejected.Store(true)
 				}
-				TailscaleTunResult(token, pkt, true)
 			}
+			TailscaleTunResult(token, pkt, true)
 			return true
 		}},
 	}
@@ -248,7 +265,9 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 				last.Store(&reply)
 			}
 			if !TailscaleTunPacket(11, 0, reply) {
-				rejected.Store(true)
+				if f, frag := decodePeerFragment(reply); !frag || f.offset == 0 {
+					rejected.Store(true)
+				}
 			}
 			if part, ok := parsePeerPacket(reply); ok && part.proto == ipproto.UDP && part.src.Port() == 55000 {
 				select {
@@ -288,6 +307,7 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 				src = parsed
 			}
 		}
+		testOrdinaryFragments(t, host.currentSession(), src, dst)
 		for _, port := range []uint16{5900, 49152, 55000, 65535} {
 			addr := tcpip.FullAddress{NIC: 1, Addr: local, Port: port}
 			listener, e := gonet.ListenTCP(sys, addr, family)
@@ -318,8 +338,14 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 			conn.Close()
 			server.Close()
 			listener.Close()
-			socket, e := gonet.DialUDP(sys, &addr, nil, family)
-			require.NoError(t, e)
+			var wq waiter.Queue
+			ep, endpointErr := sys.NewEndpoint(udp.ProtocolNumber, family, &wq)
+			require.Nil(t, endpointErr)
+			if family == ipv4.ProtocolNumber {
+				require.Nil(t, ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDont)))
+			}
+			require.Nil(t, ep.Bind(addr))
+			socket := gonet.NewUDPConn(&wq, ep)
 			pc, e := remote.ListenPacket(network, netip.AddrPortFrom(src, port).String())
 			require.NoError(t, e)
 			_ = pc.SetDeadline(time.Now().Add(4 * time.Second))
@@ -330,12 +356,44 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 			require.NoError(t, e)
 			require.Equal(t, "raw", string(data[:n]))
 			require.Equal(t, pc.LocalAddr().String(), from.String())
+			if port == 65535 {
+				revision.Add(1)
+			}
 			_, e = socket.WriteTo([]byte("reply"), from)
 			require.NoError(t, e)
 			n, from, e = pc.ReadFrom(data)
 			require.NoError(t, e)
 			require.Equal(t, "reply", string(data[:n]))
 			require.Equal(t, dest.String(), from.String())
+			if port == 65535 {
+				moveDuringCheck.Store(true)
+				revision.Add(1)
+				_, e = pc.WriteTo([]byte("superseded"), net.UDPAddrFromAddrPort(dest))
+				require.NoError(t, e)
+				require.Eventually(t, func() bool { return !moveDuringCheck.Load() }, time.Second, 10*time.Millisecond)
+				for _, size := range []int{1281, 8193} {
+					payload := make([]byte, size)
+					for i := range payload {
+						payload[i] = byte(i*73 + 9)
+					}
+					buf := make([]byte, size+1)
+					_, e = pc.WriteTo(payload, net.UDPAddrFromAddrPort(dest))
+					require.NoError(t, e)
+					n, origin, err := socket.ReadFrom(buf)
+					require.NoError(t, err, "inbound %s %d", network, size)
+					require.Equal(t, pc.LocalAddr().String(), origin.String())
+					require.Equal(t, payload, buf[:n])
+					payload[0] ^= 0xff
+					revision.Add(1)
+					_, e = socket.WriteTo(payload, origin)
+					require.NoError(t, e)
+					n, sender, err := pc.ReadFrom(buf)
+					require.NoError(t, err, "return %s %d", network, size)
+					require.Equal(t, dest.String(), sender.String())
+					require.Equal(t, payload, buf[:n])
+					t.Logf("%s bidirectional peer UDP %d", network, size)
+				}
+			}
 			pc.Close()
 			socket.Close()
 		}
@@ -358,12 +416,11 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 		}
 	}
 	service := netip.AddrPortFrom(dst, 5909)
-	block.Store(true)
-	revision.Add(1)
+	testPeerChangingRoute(t, host.currentSession(), service, p, func() { block.Store(true); revision.Add(1) })
 	send := func(port uint16) {
 		pc, e := remote.ListenPacket("udp"+map[bool]string{true: "4", false: "6"}[src.Is4()], netip.AddrPortFrom(src, port).String())
 		require.NoError(t, e)
-		_, e = pc.WriteTo([]byte("x"), net.UDPAddrFromAddrPort(service))
+		_, e = pc.WriteTo(bytes.Repeat([]byte{0x54}, 8193), net.UDPAddrFromAddrPort(service))
 		require.NoError(t, e)
 		pc.Close()
 	}
@@ -408,13 +465,26 @@ func TestTailscalePassthroughLeaseTimes(t *testing.T) {
 	now := time.Now()
 	fin := peerPacket{proto: ipproto.TCP, flags: 1}
 	ack := peerPacket{proto: ipproto.TCP, flags: 16}
-	l := &peerLease{flow: &accessFlow{}, delivered: true}
+	grant := &accessGrant{ctx: t.Context(), raw: &peerAccess{network: peerNetwork.Load()}, host: TailscaleAccessHost{ForwardVersion: func() (uint64, uint64, bool) { return 1, 1, true }}}
+	active := &accessFlow{g: grant, epoch: 1, version: 1}
+	idle := &peerLease{flow: active, delivered: true}
+	idle.touch(peerPacket{proto: ipproto.UDP}, now, true)
+	require.True(t, idle.expired(now.Add(time.Minute)))
+	active.version = 2
+	require.True(t, idle.expired(now.Add(time.Minute)))
+	active.epoch = 2
+	require.False(t, idle.expired(now.Add(time.Minute)))
+	require.Nil(t, idle.flow)
+	active.epoch = 1
+	l := &peerLease{flow: active, delivered: true}
 	l.touch(fin, now, true)
 	l.touch(ack, now.Add(time.Second), false)
 	require.True(t, l.expires.After(now.Add(time.Minute)))
 	l.touch(fin, now.Add(2*time.Second), false)
 	l.touch(ack, now.Add(3*time.Second), true)
 	require.Equal(t, now.Add(17*time.Second), l.expires)
+	require.True(t, l.expired(now.Add(17*time.Second)))
+	l.retire(now.Add(17 * time.Second))
 	require.False(t, l.expired(now.Add(time.Minute)))
 	require.Nil(t, l.flow)
 	require.True(t, l.expired(now.Add(138*time.Second)))

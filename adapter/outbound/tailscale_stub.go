@@ -93,3 +93,5 @@ func NotifyTailscaleNetworkChange()                  {}
 func InvalidateTailscalePassthrough()                {}
 func TailscaleTunResult(uint64, []byte, bool)        {}
 func TailscaleTunPacket(uint64, uint64, []byte) bool { return false }
+
+func TailscaleTunRecheck(uint64, uint64, []byte) bool { return false }

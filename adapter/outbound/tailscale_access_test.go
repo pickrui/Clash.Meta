@@ -150,20 +150,24 @@ func TestTailscaleFixtureRestricted(t *testing.T) {
 	}
 	src, dst := addr(b, 0), addr(a, 0)
 	require.Nil(t, client.inbound(src, dst, ipproto.TCP))
+	var denyLocal atomic.Bool
+	policyHost := TailscaleAccessHost{AllowService: func(_ context.Context, source, dest netip.AddrPort, udp bool) bool {
+		return !denyLocal.Load() && source.Addr() != dest.Addr() && dest.Port() == port
+	}}
 	req := TailscaleAccess{Ticket: a.AccessTicket, Sources: b.Self.Addresses, Ports: []uint16{port, 53}}
-	require.Error(t, host.SetAccess(ctx, state, fixture.Control+"-wrong", req, TailscaleAccessHost{}))
-	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{Blocked: []uint16{port}}))
-	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{PortReserved: func(v uint16) bool { return v == port }}))
+	require.Error(t, host.SetAccess(ctx, state, fixture.Control+"-wrong", req, policyHost))
+	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{AllowService: policyHost.AllowService, Blocked: []uint16{port}}))
+	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{AllowService: policyHost.AllowService, PortReserved: func(v uint16) bool { return v == port }}))
 	for _, bad := range []uint16{0, 46152, a.ListenPort} {
 		invalid := req
 		invalid.Ports = []uint16{bad}
-		require.Error(t, host.SetAccess(ctx, state, fixture.Control, invalid, TailscaleAccessHost{}))
+		require.Error(t, host.SetAccess(ctx, state, fixture.Control, invalid, policyHost))
 	}
 	ns, err := client.server.Netstack(ctx)
 	require.NoError(t, err)
 	hold, err := ns.ReserveIngressPort(port)
 	require.NoError(t, err)
-	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{}))
+	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, policyHost))
 	hold()
 	require.NotZero(t, b.ListenPort)
 	otherPort := netip.AddrPortFrom(dst.Addr(), b.ListenPort)
@@ -191,7 +195,7 @@ func TestTailscaleFixtureRestricted(t *testing.T) {
 		require.NoError(t, err)
 		conflict := req
 		conflict.Ports = []uint16{onWire.Port()}
-		require.Error(t, host.SetAccess(ctx, state, fixture.Control, conflict, TailscaleAccessHost{}))
+		require.Error(t, host.SetAccess(ctx, state, fixture.Control, conflict, policyHost))
 		require.NoError(t, active.Close())
 	}
 	for _, p := range []uint16{49151, 49152, 55000, 65535} {
@@ -200,7 +204,7 @@ func TestTailscaleFixtureRestricted(t *testing.T) {
 		}
 		boundary := req
 		boundary.Ports = []uint16{p}
-		g, e := client.prepareAccess(boundary, TailscaleAccessHost{}, host.seq)
+		g, e := client.prepareAccess(boundary, policyHost, host.seq)
 		require.NoError(t, e)
 		g.cancel()
 	}
@@ -210,7 +214,7 @@ func TestTailscaleFixtureRestricted(t *testing.T) {
 		}
 		return []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("10.0.0.1")}, nil
 	}
-	require.NoError(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{Lookup: localDNS}))
+	require.NoError(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{Lookup: localDNS, AllowService: policyHost.AllowService}))
 	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{}))
 	require.Eventually(t, func() bool { return client.inbound(src, dst, ipproto.TCP) != nil }, 8*time.Second, 100*time.Millisecond)
 	require.Nil(t, client.inbound(src, otherPort, ipproto.UDP))
@@ -223,6 +227,31 @@ func TestTailscaleFixtureRestricted(t *testing.T) {
 	require.Nil(t, client.inbound(netip.AddrPortFrom(netip.MustParseAddr(fixture.Peer4), port), dst, ipproto.UDP))
 	require.Nil(t, client.inbound(src, netip.AddrPortFrom(dst.Addr(), 46152), ipproto.TCP))
 	require.Nil(t, client.inbound(src, netip.AddrPortFrom(dst.Addr(), port+1), ipproto.TCP))
+	denyLocal.Store(true)
+	for _, proto := range []ipproto.Proto{ipproto.TCP, ipproto.UDP} {
+		flow := client.inbound(src, dst, proto)
+		require.NotNil(t, flow)
+		require.False(t, flow.route(ctx, true))
+		dnsFlow := client.inbound(src, netip.AddrPortFrom(dst.Addr(), 53), proto)
+		require.NotNil(t, dnsFlow)
+		require.True(t, dnsFlow.route(ctx, true))
+	}
+	denyLocal.Store(false)
+	for _, ip := range a.Self.Addresses {
+		m := &C.Metadata{NetWork: C.UDP, DstIP: netip.MustParseAddr(ip), DstPort: 5909, SrcPort: 5909}
+		first, err := guest.ListenPacketContext(ctx, m)
+		require.NoError(t, err)
+		addr, err := netip.ParseAddrPort(first.(*packetConn).EnhancePacketConn.LocalAddr().String())
+		require.NoError(t, err)
+		require.Equal(t, uint16(5909), addr.Port())
+		second, err := guest.ListenPacketContext(ctx, m)
+		require.NoError(t, err)
+		addr, err = netip.ParseAddrPort(second.(*packetConn).EnhancePacketConn.LocalAddr().String())
+		require.NoError(t, err)
+		require.NotEqual(t, uint16(5909), addr.Port())
+		second.Close()
+		first.Close()
+	}
 	var open []net.Conn
 	require.Len(t, a.Self.Addresses, 2)
 	require.Len(t, b.Self.Addresses, 2)
@@ -454,8 +483,10 @@ func TestTailscaleFixtureRestrictedPorts(t *testing.T) {
 		status := waitTailscaleStatus(t, ctx, ts, runningWithPeer)
 		if relay {
 			require.Zero(t, status.ListenPort)
+			require.Zero(t, status.ListenPort6)
 		} else {
 			require.NotZero(t, status.ListenPort)
+			require.Equal(t, ts.currentSession().server.Sys().MagicSock.Get().LocalPort6(), status.ListenPort6)
 			require.NotEqual(t, uint16(port), status.ListenPort)
 		}
 		requireTCPEcho(t, ctx, ts, &C.Metadata{NetWork: C.TCP, DstIP: netip.MustParseAddr(fixture.Peer4), DstPort: 8080})

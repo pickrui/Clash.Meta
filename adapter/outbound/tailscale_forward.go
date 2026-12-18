@@ -30,7 +30,7 @@ func (f *accessFlow) route(ctx context.Context, refresh bool) bool {
 	if !f.permitted() {
 		return false
 	}
-	if f.local {
+	if f.peerDNS || f.local && f.dst.Port() == 53 {
 		return true
 	}
 	f.routeMu.Lock()
@@ -48,12 +48,16 @@ func (f *accessFlow) route(ctx context.Context, refresh bool) bool {
 		}
 	}
 	f.checked = false
-	if localDestination(f.dst.Addr()) {
+	allow := f.g.host.AllowForward
+	if f.local {
+		allow = f.g.host.AllowService
+	}
+	if allow == nil || !f.local && localDestination(f.dst.Addr()) {
 		return false
 	}
 	limited, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if !f.g.host.AllowForward(limited, f.src, f.dst, f.proto == ipproto.UDP) || !f.permitted() {
+	if !allow(limited, f.src, f.dst, f.proto == ipproto.UDP) || !f.permitted() {
 		return false
 	}
 	if version != nil {

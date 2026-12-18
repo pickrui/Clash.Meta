@@ -212,7 +212,7 @@ type Impl struct {
 	// It can only be set before calling Start.
 	ProcessSubnets  bool
 	RestrictIngress bool
-	PeerIngress     func([]byte) bool
+	PeerIngress     func(*packet.Parsed) bool
 
 	ipstack   *stack.Stack
 	linkEP    *linkEndpoint
@@ -1437,7 +1437,7 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) 
 		return filter.DropSilently, gro
 	}
 
-	if ns.RestrictIngress && ns.PeerIngress != nil && ns.isLocalIP(destIP) && ns.PeerIngress(p.Buffer()) {
+	if ns.RestrictIngress && ns.PeerIngress != nil && ns.isLocalIP(destIP) && ns.PeerIngress(p) {
 		return filter.DropSilently, gro
 	}
 
@@ -1918,6 +1918,13 @@ func (ns *Impl) ListenPacket(network, address string) (net.PacketConn, error) {
 	ep, nserr := ns.ipstack.NewEndpoint(udp.ProtocolNumber, networkProto, &wq)
 	if nserr != nil {
 		return nil, fmt.Errorf("netstack: NewEndpoint: %v", nserr)
+	}
+	// gVisor otherwise emits locally fragmented UDP with DF set and ID zero.
+	if ns.RestrictIngress && networkProto == ipv4.ProtocolNumber {
+		if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDont)); err != nil {
+			ep.Close()
+			return nil, fmt.Errorf("netstack: IPv4 UDP PMTU: %v", err)
+		}
 	}
 	localAddress := tcpip.FullAddress{
 		NIC:  nicID,
