@@ -87,3 +87,79 @@ func TestResolveMagicDNS(t *testing.T) {
 		})
 	}
 }
+
+func TestRestrictedIngressOwner(t *testing.T) {
+	b := newTestLocalBackend(t)
+	b.RestrictPeerSources()
+	nb := b.currentNode()
+	p4, p6 := netip.MustParsePrefix("100.64.0.2/32"), netip.MustParsePrefix("fd7a:115c:a1e0::2/128")
+	a := &tailcfg.Node{ID: 2, StableID: "a", Key: makeNodeKeyFromID(2), DiscoKey: makeDiscoKeyFromID(2), Addresses: []netip.Prefix{p4, p6}, AllowedIPs: []netip.Prefix{p4, p6}}
+	x := &tailcfg.Node{ID: 3, StableID: "x", Key: makeNodeKeyFromID(3), DiscoKey: makeDiscoKeyFromID(3), Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.3/32")}, AllowedIPs: []netip.Prefix{p4, p6, netip.MustParsePrefix("100.64.0.3/32"), netip.MustParsePrefix("192.168.1.0/24")}}
+	vip := netip.MustParsePrefix("100.100.5.5/32")
+	x.AllowedIPs = append(x.AllowedIPs, vip, netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0"))
+	nb.SetNetMap(&netmap.NetworkMap{SelfNode: (&tailcfg.Node{ID: 1, Key: makeNodeKeyFromID(1)}).View(), Peers: []tailcfg.NodeView{a.View(), x.View()}})
+	nb.updateRouteManagerPrefs(routePrefs{RouteAll: true, ExitNodeSelected: true, ExitNodeID: x.StableID})
+	for _, node := range []*tailcfg.Node{a, x} {
+		routes, ok := b.peerAllowedIPs(node.Key)
+		if !ok {
+			t.Fatal("missing peer")
+		}
+		for _, addr := range []netip.Addr{p4.Addr(), p6.Addr()} {
+			match := false
+			for _, route := range routes {
+				match = match || route.Contains(addr)
+			}
+			if match != (node == a) {
+				t.Fatalf("peer %s: %v for %s", node.StableID, routes, addr)
+			}
+		}
+	}
+	routes, _ := b.peerAllowedIPs(x.Key)
+	for addr, want := range map[string]bool{"::ffff:100.64.0.2": false, "100.64.0.123": false, "fd7a:115c:a1e0::123": false, "1.1.1.1": true, "2606:4700:4700::1111": true, "192.168.1.1": true} {
+		ok := false
+		for _, r := range routes {
+			ok = ok || r.Contains(netip.MustParseAddr(addr))
+		}
+		if ok != want {
+			t.Fatalf("exit route %s: %t", addr, ok)
+		}
+	}
+	found := false
+	for _, r := range routes {
+		found = found || r.Contains(vip.Addr())
+	}
+	if !found || nb.ingress[vip.Addr()] != nil {
+		t.Fatal("service VIP lost or grantable")
+	}
+	old := nb.ingress[p4.Addr()]
+	dup := x.View().AsStruct()
+	dup.Addresses = append(dup.Addresses, p4)
+	upsert := func(p *tailcfg.Node) {
+		res, ok := nb.UpdateNetmapDelta([]netmap.NodeMutation{netmap.NodeMutationUpsert{Node: p.View()}})
+		if !ok {
+			t.Fatal("delta")
+		}
+		if _, seen := res.ChangedAllowedIPs[a.Key]; !seen {
+			t.Fatal("peer not resynced")
+		}
+	}
+	upsert(dup)
+	if nb.ingress[p4.Addr()] != nil {
+		t.Fatal("ambiguous owner")
+	}
+	upsert(x)
+	if nb.ingress[p4.Addr()] == nil || nb.ingress[p4.Addr()] == old {
+		t.Fatal("stale authorization")
+	}
+	rotated := a.View().AsStruct()
+	rotated.Key = makeNodeKeyFromID(4)
+	upsert(rotated)
+	upsert(a)
+	if !nb.firstOwner[p4.Addr()].IsZero() {
+		t.Fatal("reused key restored old grantability")
+	}
+	nb.SetNetMap(&netmap.NetworkMap{SelfNode: (&tailcfg.Node{ID: 1, Key: makeNodeKeyFromID(1), Addresses: []netip.Prefix{p4}}).View(), Peers: []tailcfg.NodeView{a.View()}})
+	if nb.ingress[p4.Addr()] != nil {
+		t.Fatal("self conflict")
+	}
+}

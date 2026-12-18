@@ -472,7 +472,9 @@ func (a *Dialer) tryURLUpgrade(ctx context.Context, u *url.URL, optAddr netip.Ad
 		tr.Proxy = nil
 		tr.DialContext = dialer
 	} else {
-		if buildfeatures.HasUseProxy {
+		if a.NoSystemProxy {
+			tr.Proxy = nil
+		} else if buildfeatures.HasUseProxy {
 			tr.Proxy = a.getProxyFunc()
 			if set, ok := feature.HookProxySetTransportGetProxyConnectHeader.GetOk(); ok {
 				set(tr)

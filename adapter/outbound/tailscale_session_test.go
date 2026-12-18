@@ -5,10 +5,14 @@ package outbound
 import (
 	"context"
 	"encoding/json"
+	"github.com/metacubex/tailscale/derp/derphttp"
+	"github.com/metacubex/tailscale/net/netmon"
+	"github.com/metacubex/tailscale/net/tsdial"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -653,13 +657,13 @@ func TestTailscaleControlFollowsRules(t *testing.T) {
 	system := &controlSystemDialer{}
 	route := newTailscaleControlRoute(TailscaleOption{BasicOption: BasicOption{TunnelForAPI: rules}}, system)
 	control := netip.MustParseAddr("192.200.0.113")
-	route.learn("ControlPlane.Tailscale.com", []netip.Addr{control})
+	d := &tsdial.Dialer{ControlDialer: route.DialContext, SystemDialer: system.DialContext}
 
-	_, err := route.DialContext(context.Background(), "tcp", "192.200.0.113:443")
+	_, err := d.ControlDial(context.Background(), "tcp", "192.200.0.113:443")
 	require.NoError(t, err)
 	require.Equal(t, "controlplane.tailscale.com", rules.got.Host)
 	require.Equal(t, control, rules.got.DstIP)
-	_, err = route.DialContext(context.Background(), "tcp", "199.38.181.104:443")
+	_, err = d.SystemDial(context.Background(), "tcp", "199.38.181.104:443")
 	require.NoError(t, err)
 	require.Equal(t, []string{"199.38.181.104:443"}, system.dialed, "DERP keeps the system dialer")
 
@@ -689,6 +693,11 @@ func TestTailscaleExitSelectionAndShortNames(t *testing.T) {
 		require.Empty(t, resolveTailnetExit(v, status))
 	}
 	b.Online = true
+	addrs := b.TailscaleIPs
+	b.TailscaleIPs = nil
+	require.Equal(t, a.ID, resolveTailnetExit("auto", status))
+	require.Empty(t, resolveTailnetExit("n-B", status))
+	b.TailscaleIPs = addrs
 	require.Empty(t, resolveTailnetExit("auto", status))
 	b.DNSName = "other.shared.ts.net."
 	require.False(t, tailnetRoutes(status, true, true, tailcfg.DNSConfig{}).MatchHost("other"))
@@ -711,11 +720,15 @@ func TestTailscaleDNSAndRelaySettings(t *testing.T) {
 	require.True(t, r.MatchHost("other.shared.ts.net"))
 	require.False(t, tailnetRoutes(status, false, false, dns).MatchHost("nas"))
 	useTailscaleHome(t)
-	node, err := NewTailscale(TailscaleOption{Name: "work", DNSServers: []string{"system", "100.64.0.2"}, UnderlyingProxy: "via"})
+	node, err := NewTailscale(TailscaleOption{Name: "work", DNSServers: []string{"system", "100.64.0.2", "100.64.0.2:5353", "[fd00::1]:5354"}, UnderlyingProxy: "via"})
 	require.NoError(t, err)
 	defer node.Close()
 	require.Equal(t, "via", node.ProxyInfo().DialerProxy)
-	require.Equal(t, []string{"100.64.0.2"}, node.option.DNSServers)
+	require.Equal(t, []string{"100.64.0.2", "100.64.0.2:5353", "[fd00::1]:5354"}, node.serverFactory()("").TailnetResolvers)
+	for _, s := range []string{"224.0.0.1:53", "1.2.3.4:0", "[fd00::1]:65536", "tls://1.1.1.1", "[::ffff:224.0.0.1]:53", "[fe80::1%en0]:53"} {
+		_, e := NewTailscale(TailscaleOption{DNSServers: []string{s}})
+		require.Error(t, e)
+	}
 	require.True(t, node.serverFactory()("").DERPOnly)
 	_, err = NewTailscale(TailscaleOption{BasicOption: BasicOption{DialerProxy: "first"}, UnderlyingProxy: "second"})
 	require.Error(t, err)
@@ -740,4 +753,78 @@ func TestTailscaleInterfaceDoesNotFallBackByDefault(t *testing.T) {
 	next, err := d.path()
 	require.NoError(t, err)
 	require.Same(t, fallback, next)
+}
+
+func TestTailscalePrivateSignIn(t *testing.T) {
+	useTailscaleHome(t)
+	t.Setenv("TS_CONTROL_URL", "https://unrelated.invalid")
+	t.Setenv("TS_AUTHKEY", "unused")
+	node, err := NewTailscale(TailscaleOption{Name: "login"})
+	require.NoError(t, err)
+	defer node.Close()
+	server := node.serverFactory()("")
+	require.Equal(t, ipn.DefaultControlURL, server.ControlURL)
+	require.Empty(t, server.AuthKey)
+	require.True(t, server.RestrictIngress)
+	require.Empty(t, tailnetLogMessage("AuthURL is %v", "https://login.example/identity"))
+	require.Empty(t, tailnetLogMessage("go to: %s", "https://control.example/a/random"))
+	require.Empty(t, tailnetLogMessage("bad key %s", "tskey-auth-demo"))
+	require.Equal(t, "DERP offline", tailnetLogMessage("DERP %s", "offline"))
+}
+
+func TestTailscaleEffectiveExit(t *testing.T) {
+	before := TailscaleExitChanged
+	defer func() { TailscaleExitChanged = before }()
+	calls := 0
+	TailscaleExitChanged = func() { calls++ }
+	s := new(tailscaleSession)
+	for _, id := range []tailcfg.StableNodeID{"", "a", "a", "b", "", "", "b"} {
+		s.recordExit(id)
+	}
+	require.Equal(t, 4, calls)
+}
+
+type refusedRelay struct {
+	C.Dialer
+	attempts atomic.Int32
+}
+
+func (d *refusedRelay) DialContext(context.Context, string, string) (net.Conn, error) {
+	d.attempts.Add(1)
+	return nil, errAccessDenied
+}
+
+func TestTailscaleControlAndRelayShareAddress(t *testing.T) {
+	const ip = "192.0.2.1"
+	relay := new(refusedRelay)
+	direct := new(atomic.Int32)
+	route := newTailscaleControlRoute(TailscaleOption{ControlURL: "https://control.invalid"}, relay)
+	route.hostDial = func(context.Context, string, string, string) (net.Conn, error) {
+		direct.Add(1)
+		return nil, nil
+	}
+	d := &tsdial.Dialer{ControlDialer: route.DialContext, SystemDialer: relay.DialContext}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	_, err := d.ControlDial(ctx, "tcp4", ip+":443")
+	require.NoError(t, err)
+	require.Equal(t, int32(1), direct.Load())
+	dc := derphttp.NewNetcheckClient(t.Logf, netmon.NewStatic())
+	defer dc.Close()
+	dc.SetURLDialer(d.SystemDial)
+	for _, port := range []int{443, 8443} {
+		region := &tailcfg.DERPRegion{RegionID: 1, RegionCode: "fixture", Nodes: []*tailcfg.DERPNode{{
+			Name: "1", RegionID: 1, HostName: "control.invalid", IPv4: ip, IPv6: "none", DERPPort: port,
+		}}}
+		_, _, _, err = dc.DialRegionTLS(ctx, region)
+		require.Error(t, err)
+	}
+	require.Equal(t, int32(1), direct.Load())
+	require.Equal(t, int32(2), relay.attempts.Load())
+	_, err = d.ControlDial(ctx, "tcp4", "192.0.2.2:443")
+	require.NoError(t, err)
+	require.Equal(t, int32(2), direct.Load())
+	explicit := newTailscaleControlRoute(TailscaleOption{ControlURL: "https://control.invalid", BasicOption: BasicOption{DialerProxy: "via"}}, relay)
+	_, err = explicit.DialContext(ctx, "tcp", "control.invalid:443")
+	require.ErrorIs(t, err, errAccessDenied)
 }

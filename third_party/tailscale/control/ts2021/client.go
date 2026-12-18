@@ -65,7 +65,7 @@ type ClientOpts struct {
 	// It is of the form https://<host>:<port> (no trailing slash).
 	ServerPubKey key.MachinePublic
 
-	// Dialer's SystemDial function is used to connect to the server.
+	// Dialer's ControlDial function is used to connect to the server.
 	Dialer *tsdial.Dialer
 
 	// Optional fields follow
@@ -250,7 +250,8 @@ func (nc *Client) dial(ctx context.Context) (*Conn, error) {
 		MachineKey:      nc.opts.PrivKey,
 		ControlKey:      nc.opts.ServerPubKey,
 		ProtocolVersion: cmp.Or(nc.opts.ProtocolVersion, uint16(tailcfg.CurrentCapabilityVersion)),
-		Dialer:          nc.opts.Dialer.SystemDial,
+		Dialer:          nc.opts.Dialer.ControlDial,
+		NoSystemProxy:   nc.opts.Dialer.ControlDialer != nil,
 		DNSCache:        nc.opts.DNSCache,
 		DialPlan:        dialPlan,
 		Logf:            nc.logf,

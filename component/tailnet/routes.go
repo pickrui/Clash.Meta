@@ -171,3 +171,14 @@ func Lookup(name string) *Routes {
 	}
 	return current.source.Routes()
 }
+
+func ClaimsHost(host string) bool {
+	sourcesMu.RLock()
+	defer sourcesMu.RUnlock()
+	for _, entry := range sources {
+		if r := entry.source.Routes(); r != nil && r.MatchHost(host) {
+			return true
+		}
+	}
+	return false
+}

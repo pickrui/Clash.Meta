@@ -117,7 +117,10 @@ type nodeBackend struct {
 
 	// nodeByAddr maps nodes' own addresses (excluding subnet routes) to node IDs.
 	// It is mutated in place (with mu held) and must not escape the [nodeBackend].
-	nodeByAddr map[netip.Addr]tailcfg.NodeID
+	nodeByAddr      map[netip.Addr]tailcfg.NodeID
+	restrictSources bool
+	ingress         map[netip.Addr]*IngressOwner
+	firstOwner      map[netip.Addr]key.NodePublic
 
 	// nodeByKey is an index of node public key to node ID for fast lookups.
 	// It is mutated in place (with mu held) and must not escape the [nodeBackend].
@@ -291,7 +294,57 @@ func (nb *nodeBackend) PeerAllowedIPs(k key.NodePublic) ([]netip.Prefix, bool) {
 	}
 	// Holding nb.mu satisfies routeMgr's serialization requirement:
 	// all routeMgr mutations also run under nb.mu.
-	return nb.routeMgr.PeerAllowedIPs(id)
+	routes, ok := nb.routeMgr.PeerAllowedIPs(id)
+	if !nb.restrictSources || !ok {
+		return routes, ok
+	}
+	p := nb.peers[id]
+	if !p.Valid() || p.Key() != k {
+		return nil, false
+	}
+	var ips netipx.IPSetBuilder
+	for _, r := range routes {
+		ips.AddPrefix(r)
+	}
+	ips.RemovePrefix(tsaddr.CGNATRange())
+	ips.RemovePrefix(tsaddr.TailscaleULARange())
+	ips.RemovePrefix(netip.MustParsePrefix("::ffff:0:0/96"))
+	for _, r := range routes {
+		if r.Overlaps(tsaddr.ChromeOSVMRange()) {
+			if r.Bits() > tsaddr.ChromeOSVMRange().Bits() {
+				ips.AddPrefix(r)
+			} else {
+				ips.AddPrefix(tsaddr.ChromeOSVMRange())
+			}
+		}
+		ip := r.Addr()
+		if r.IsSingleIP() && !ip.Is4In6() && tsaddr.IsTailscaleIP(ip) {
+			if _, assigned := nb.ingress[ip]; !assigned {
+				// Preserve a service VIP without ever treating its advertiser as an ingress identity.
+				ips.Add(ip)
+				nb.recordSourceLocked(ip, k)
+			}
+		}
+	}
+	for i := 0; i < p.Addresses().Len(); i++ {
+		a := p.Addresses().At(i)
+		owner := nb.ingress[a.Addr()]
+		if owner == nil || owner.key != k || !a.IsSingleIP() {
+			continue
+		}
+		for _, r := range routes {
+			if r.Contains(a.Addr()) {
+				ips.Add(a.Addr())
+				break
+			}
+		}
+	}
+	set, err := ips.IPSet()
+	if err != nil {
+		return nil, false
+	}
+	out := set.Prefixes()
+	return out, len(out) > 0
 }
 
 // NodeByWireGuardString returns the node ID of the peer whose
@@ -911,7 +964,7 @@ func (nb *nodeBackend) updatePeersLocked() (discoChanged []key.NodePublic, route
 		rt.UpsertPeer(p)
 	}
 	res := rt.Commit()
-	return discoChanged, res.AllowedIPs
+	return discoChanged, nb.updateIngressLocked(res.AllowedIPs)
 }
 
 // recordTSMPLearnedDisco notes that a peer's new disco key was learned via
@@ -1101,6 +1154,7 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 	// multiple times on a node if it's mutated multiple times in this
 	// call (e.g. its endpoints + online status both change)
 	var mutableNodes map[tailcfg.NodeID]*tailcfg.Node
+	var membership bool
 
 	// Mirror peer add/remove mutations into the route manager.
 	// The Commit is unconditional (even if we panic or return false)
@@ -1110,11 +1164,15 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 	rt := nb.routeMgr.Begin()
 	defer func() {
 		res.ChangedAllowedIPs = rt.Commit().AllowedIPs
+		if membership {
+			res.ChangedAllowedIPs = nb.updateIngressLocked(res.ChangedAllowedIPs)
+		}
 	}()
 
 	for _, m := range muts {
 		switch m := m.(type) {
 		case netmap.NodeMutationUpsert:
+			membership = true
 			nid := m.Node.ID()
 			if old, ok := nb.peers[nid]; ok {
 				if old.Key() == m.Node.Key() {
@@ -1159,6 +1217,7 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 			rt.UpsertPeer(m.Node)
 			continue
 		case netmap.NodeMutationRemove:
+			membership = true
 			nid := m.NodeIDBeingMutated()
 			if old, ok := nb.peers[nid]; ok {
 				addrs := old.Addresses()
@@ -1663,4 +1722,93 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 	}
 
 	return dcfg
+}
+
+// IngressOwner identifies an uninterrupted, unique host address assignment.
+type IngressOwner struct {
+	id     tailcfg.NodeID
+	stable tailcfg.StableNodeID
+	key    key.NodePublic
+}
+
+func (b *LocalBackend) RestrictPeerSources() {
+	nb := b.currentNode()
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	nb.restrictSources = true
+	nb.updateIngressLocked(nil)
+}
+
+func (nb *nodeBackend) updateIngressLocked(changed routemanager.PeersWithRouteChanges) routemanager.PeersWithRouteChanges {
+	if !nb.restrictSources {
+		return changed
+	}
+	next := make(map[netip.Addr]*IngressOwner, len(nb.peers)*2)
+	if nm := nb.netMap; nm != nil && nm.SelfNode.Valid() {
+		addrs := nm.SelfNode.Addresses()
+		for i := 0; i < addrs.Len(); i++ {
+			if a := addrs.At(i); a.IsSingleIP() {
+				next[a.Addr().Unmap()] = nil
+			}
+		}
+	}
+	for _, p := range nb.peers {
+		for i := 0; i < p.Addresses().Len(); i++ {
+			a := p.Addresses().At(i)
+			ip := a.Addr()
+			if !a.IsSingleIP() || ip.Is4In6() || !tsaddr.IsTailscaleIP(ip) {
+				continue
+			}
+			if _, found := next[ip]; found {
+				next[ip] = nil
+				continue
+			}
+			owner := IngressOwner{p.ID(), p.StableID(), p.Key()}
+			if old := nb.ingress[ip]; old != nil && *old == owner {
+				next[ip] = old
+			} else {
+				next[ip] = &owner
+			}
+		}
+	}
+	for ip, old := range nb.ingress {
+		if old != nil && old != next[ip] {
+			mak.Set(&changed, old.key, nil)
+		}
+	}
+	for ip, owner := range next {
+		if owner != nil && owner != nb.ingress[ip] {
+			if previous, ok := nb.firstOwner[ip]; ok && previous != owner.key && !previous.IsZero() {
+				mak.Set(&changed, previous, nil)
+			}
+			nb.recordSourceLocked(ip, owner.key)
+			mak.Set(&changed, owner.key, nil)
+		}
+	}
+	nb.ingress = next
+	return changed
+}
+
+func (nb *nodeBackend) recordSourceLocked(ip netip.Addr, k key.NodePublic) {
+	if prev, seen := nb.firstOwner[ip]; seen && prev != k {
+		k = key.NodePublic{}
+	}
+	mak.Set(&nb.firstOwner, ip, k)
+}
+
+func (b *LocalBackend) IngressPeer(ip netip.Addr) (tailcfg.NodeView, *IngressOwner) {
+	nb := b.currentNode()
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	owner := nb.ingress[ip]
+	// An old WireGuard peer may still be materializing while keys change.
+	if owner != nil && !owner.key.IsZero() && nb.firstOwner[ip] == owner.key {
+		p := nb.peers[owner.id]
+		if p.Valid() && p.Key() == owner.key && p.StableID() == owner.stable {
+			if _, ok := nb.userProfiles[p.User()]; ok {
+				return p, owner
+			}
+		}
+	}
+	return tailcfg.NodeView{}, nil
 }

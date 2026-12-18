@@ -26,19 +26,44 @@ import (
 	"time"
 )
 
-func (f *accessFlow) route(ctx context.Context) bool {
+func (f *accessFlow) route(ctx context.Context, refresh bool) bool {
 	if !f.permitted() {
 		return false
 	}
 	if f.local {
 		return true
 	}
+	f.routeMu.Lock()
+	defer f.routeMu.Unlock()
+	version := f.g.host.ForwardVersion
+	var epoch, stamp uint64
+	if version != nil {
+		var running bool
+		epoch, stamp, running = version()
+		if !running {
+			return false
+		}
+		if !refresh && f.checked && epoch == f.epoch && stamp == f.version {
+			return true
+		}
+	}
+	f.checked = false
 	if localDestination(f.dst.Addr()) {
 		return false
 	}
 	limited, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return f.g.host.AllowForward(limited, f.src, f.dst, f.proto == ipproto.UDP) && f.permitted()
+	if !f.g.host.AllowForward(limited, f.src, f.dst, f.proto == ipproto.UDP) || !f.permitted() {
+		return false
+	}
+	if version != nil {
+		e, v, running := version()
+		if !running || e != epoch || v != stamp {
+			return false
+		}
+		f.epoch, f.version, f.checked = e, v, true
+	}
+	return true
 }
 
 func (f *accessFlow) serve(c net.Conn) {
@@ -53,7 +78,7 @@ func (f *accessFlow) serve(c net.Conn) {
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { c.Close() })
 	defer stop()
-	if !f.route(ctx) {
+	if !f.route(ctx, true) {
 		return
 	}
 	if f.peerDNS || f.local && f.dst.Port() == 53 {
@@ -81,7 +106,7 @@ func (f *accessFlow) serve(c net.Conn) {
 	defer peer.Close()
 	closePeer := context.AfterFunc(ctx, func() { peer.Close() })
 	defer closePeer()
-	if !f.route(ctx) {
+	if !f.route(ctx, true) {
 		return
 	}
 	go func() {
@@ -92,7 +117,7 @@ func (f *accessFlow) serve(c net.Conn) {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				if !f.route(ctx) {
+				if !f.route(ctx, true) {
 					cancel()
 					return
 				}
@@ -111,7 +136,7 @@ func (f *accessFlow) serve(c net.Conn) {
 		buf := make([]byte, 65536)
 		for ctx.Err() == nil {
 			n, err := src.Read(buf)
-			if ctx.Err() != nil || !f.permitted() {
+			if ctx.Err() != nil || !f.route(ctx, false) {
 				break
 			}
 			if n > 0 || err == nil && network == "udp" {
@@ -144,60 +169,65 @@ func (f *accessFlow) dns(ctx context.Context, c net.Conn) {
 	if f.g.host.Lookup == nil {
 		return
 	}
-	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-	b := make([]byte, 4096)
-	var n int
-	var err error
-	switch {
-	case f.peerDNS:
-		req, e := http.ReadRequest(bufio.NewReader(io.LimitReader(c, 8192)))
-		if e != nil {
-			return
-		}
-		defer req.Body.Close()
-		if req.URL.IsAbs() || req.URL.Path != "/dns-query" || len(req.TransferEncoding) != 0 {
-			return
-		}
-		switch req.Method {
-		case http.MethodPost:
-			if req.Header.Get("Content-Type") != "application/dns-message" || req.ContentLength < 12 || req.ContentLength > 4096 {
+	b := make([]byte, 4097)
+	for ctx.Err() == nil && f.permitted() {
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		var n int
+		var err error
+		switch {
+		case f.peerDNS:
+			req, e := http.ReadRequest(bufio.NewReader(io.LimitReader(c, 8192)))
+			if e != nil {
 				return
 			}
-			n, err = io.ReadFull(req.Body, b[:req.ContentLength])
-		case http.MethodGet:
-			b, err = base64.RawURLEncoding.DecodeString(req.URL.Query().Get("dns"))
-			n = len(b)
+			defer req.Body.Close()
+			if req.URL.IsAbs() || req.URL.Path != "/dns-query" || len(req.TransferEncoding) != 0 {
+				return
+			}
+			switch req.Method {
+			case http.MethodPost:
+				if req.Header.Get("Content-Type") != "application/dns-message" || req.ContentLength < 12 || req.ContentLength > 4096 {
+					return
+				}
+				n, err = io.ReadFull(req.Body, b[:req.ContentLength])
+			case http.MethodGet:
+				b, err = base64.RawURLEncoding.DecodeString(req.URL.Query().Get("dns"))
+				n = len(b)
+			default:
+				return
+			}
+		case f.proto == ipproto.UDP:
+			n, err = c.Read(b)
 		default:
+			if _, err = io.ReadFull(c, b[:2]); err != nil {
+				return
+			}
+			size := binary.BigEndian.Uint16(b)
+			if size > 4096 {
+				return
+			}
+			n, err = io.ReadFull(c, b[:size])
+		}
+		if err != nil || n < 12 || n > 4096 || !f.permitted() {
 			return
 		}
-	case f.proto == ipproto.UDP:
-		n, err = c.Read(b)
-	default:
-		if _, err = io.ReadFull(c, b[:2]); err != nil {
+		reply := f.answer(ctx, b[:n])
+		if len(reply) == 0 || !f.permitted() {
 			return
 		}
-		size := binary.BigEndian.Uint16(b)
-		if size > 4096 {
+		if f.peerDNS {
+			if _, err = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(reply)); err != nil {
+				return
+			}
+		} else if f.proto == ipproto.TCP {
+			reply = append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...)
+		}
+		if !f.permitted() {
 			return
 		}
-		n, err = io.ReadFull(c, b[:size])
-	}
-	if err != nil || n < 12 || n > 4096 || !f.permitted() {
-		return
-	}
-	reply := f.answer(ctx, b[:n])
-	if len(reply) == 0 || !f.permitted() {
-		return
-	}
-	if f.peerDNS {
-		if _, err = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(reply)); err != nil {
+		if n, err := c.Write(reply); err != nil || n != len(reply) || f.peerDNS {
 			return
 		}
-	} else if f.proto == ipproto.TCP {
-		reply = append(binary.BigEndian.AppendUint16(nil, uint16(len(reply))), reply...)
-	}
-	if f.permitted() {
-		_, _ = c.Write(reply)
 	}
 }
 
@@ -219,7 +249,7 @@ func (f *accessFlow) answer(ctx context.Context, wire []byte) []byte {
 	if !f.s.server.IngressBackend().AllowPeerDNSName(name) {
 		return nil
 	}
-	if routes := f.s.Routes(); routes != nil && routes.MatchHost(name) {
+	if routes := f.s.Routes(); routes != nil && routes.MatchHost(name) || tailnet.ClaimsHost(name) {
 		return nil
 	}
 	limited, cancel := context.WithTimeout(ctx, 5*time.Second)

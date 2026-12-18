@@ -256,6 +256,7 @@ type tunInjectedRead struct {
 // tunVectorReadResult is the result of a tun.Read(), or an injected packet
 // pretending to be a tun.Read().
 type tunVectorReadResult struct {
+	permitted func() bool
 	// When err AND data are nil, injected will be set with meaningful data
 	// (injected packet). If either err OR data is non-nil, injected should be
 	// ignored (a "real" tun.Read).
@@ -531,6 +532,13 @@ func (t *Wrapper) injectOutbound(r tunInjectedRead) {
 	select {
 	case t.vectorOutbound <- tunVectorReadResult{injected: r}:
 	case <-t.closed:
+	}
+}
+
+// SendPeerReply takes ownership and preserves the normal outbound filter and SNAT.
+func (t *Wrapper) SendPeerReply(packet []byte, permitted func() bool) {
+	if len(packet) > 0 && len(packet) <= MaxPacketSize && permitted != nil {
+		t.sendVectorOutbound(tunVectorReadResult{data: [][]byte{packet}, permitted: permitted})
 	}
 }
 
@@ -893,6 +901,9 @@ func (t *Wrapper) Read(buffs [][]byte, sizes []int, offset int) (int, error) {
 	pc := t.peerConfig.Load()
 	var buffsGRO *gro.GRO
 	for _, data := range res.data {
+		if res.permitted != nil && !res.permitted() {
+			continue
+		}
 		p.Decode(data[res.dataOffset:])
 
 		if buildfeatures.HasCapture && captHook != nil {

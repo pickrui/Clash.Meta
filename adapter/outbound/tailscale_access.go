@@ -24,6 +24,7 @@ import (
 
 	"github.com/metacubex/mihomo/component/iface/anet"
 	"github.com/metacubex/tailscale/ipn"
+	"github.com/metacubex/tailscale/ipn/ipnlocal"
 	"github.com/metacubex/tailscale/tailcfg"
 	"github.com/metacubex/tailscale/types/ipproto"
 	"github.com/metacubex/tailscale/types/key"
@@ -37,19 +38,21 @@ type accessIdentity struct {
 }
 
 type sessionAccess struct {
-	mu      sync.Mutex
-	nonce   string
-	pending bool
-	current atomic.Pointer[accessGrant]
-	slots   chan struct{}
+	mu           sync.Mutex
+	nonce        string
+	pending      bool
+	current      atomic.Pointer[accessGrant]
+	slots        chan struct{}
+	reservations map[uint16]func()
 }
 
 type accessGrant struct {
+	raw     *peerAccess
 	ctx     context.Context
 	cancel  context.CancelFunc
 	owner   uint64
 	self    accessIdentity
-	sources map[netip.Addr]accessIdentity
+	sources map[netip.Addr]*ipnlocal.IngressOwner
 	ports   map[uint16]bool
 	routes  []netip.Prefix
 	request TailscaleAccess
@@ -114,7 +117,7 @@ func hasNodeIP(n tailcfg.NodeView, ip netip.Addr) bool {
 }
 
 func (s *tailscaleSession) localNode() tailcfg.NodeView {
-	if s.ctx.Err() == nil && s.server.IngressBackend().State() == ipn.Running {
+	if s.ctx.Err() == nil && s.server.IngressBackend().IngressRunning() {
 		if nm := s.server.IngressBackend().NetMapNoPeers(); nm != nil && validNode(nm.SelfNode) {
 			return nm.SelfNode
 		}
@@ -124,6 +127,19 @@ func (s *tailscaleSession) localNode() tailcfg.NodeView {
 
 func (g *accessGrant) owns(self tailcfg.NodeView) bool {
 	return validNode(self) && self.StableID() == g.self.id && self.Key() == g.self.key
+}
+
+func (g *accessGrant) validFor(s *tailscaleSession) bool {
+	if !g.owns(s.localNode()) {
+		return false
+	}
+	for ip, id := range g.sources {
+		peer, current := s.server.IngressBackend().IngressPeer(ip)
+		if id != current || !validNode(peer) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *tailscaleSession) accessTicket(owner uint64, self tailcfg.NodeView) string {
@@ -151,6 +167,10 @@ func (s *tailscaleSession) accessStatus(owner uint64, st *TailscaleStatus) {
 	st.AccessTicket = s.accessTicket(owner, self)
 	if g := s.access.current.Load(); g != nil && g.owner == owner && g.owns(self) {
 		st.Access = &g.request
+		if r := g.raw; r != nil {
+			_, epoch := g.host.Tun.Target(netip.Addr{}, 0, 0)
+			st.PassthroughExpired = epoch != r.epoch || r.network != peerNetwork.Load()
+		}
 		if self.Valid() {
 			for _, r := range g.routes {
 				if approved(self, r) {
@@ -170,34 +190,22 @@ func (s *tailscaleSession) prepareAccess(req TailscaleAccess, host TailscaleAcce
 	}
 	req.Ticket = ""
 	g := &accessGrant{owner: owner, self: accessIdentity{self.StableID(), self.Key()}, request: req, host: host,
-		sources: make(map[netip.Addr]accessIdentity), ports: make(map[uint16]bool)}
-	nm := s.server.IngressBackend().NetMapWithPeers()
-	if nm == nil {
-		return nil, errAccessDenied
-	}
+		sources: make(map[netip.Addr]*ipnlocal.IngressOwner), ports: make(map[uint16]bool)}
 	for _, v := range req.Sources {
 		ip, err := netip.ParseAddr(v)
 		ip = ip.Unmap()
-		if err != nil || ip.Zone() != "" || hasNodeIP(self, ip) {
+		if err != nil || ip.Zone() != "" || hasNodeIP(self, ip) || g.sources[ip] != nil {
 			return nil, errAccessDenied
 		}
-		var id accessIdentity
-		for _, peer := range nm.Peers {
-			if peer.Valid() && hasNodeIP(peer, ip) {
-				if id.id != "" || !validNode(peer) || peer.StableID() == self.StableID() {
-					return nil, errAccessDenied
-				}
-				id = accessIdentity{peer.StableID(), peer.Key()}
-			}
-		}
-		if id.id == "" || g.sources[ip].id != "" {
+		peer, token := s.server.IngressBackend().IngressPeer(ip)
+		if token == nil || !validNode(peer) || peer.StableID() == self.StableID() {
 			return nil, errAccessDenied
 		}
-		g.sources[ip] = id
+		g.sources[ip] = token
 	}
 	for _, port := range req.Ports {
-		if port == 0 || port > 49151 || port == 46152 || port == stunReservedPort(s) || g.ports[port] ||
-			port != 53 && slices.Contains(host.Blocked, port) {
+		if port == 0 || port == 46152 || stunReservedPort(s, port) || g.ports[port] ||
+			port != 53 && (slices.Contains(host.Blocked, port) || host.PortReserved != nil && host.PortReserved(port)) {
 			return nil, errAccessDenied
 		}
 		for _, a := range self.Addresses().All() {
@@ -217,15 +225,30 @@ func (s *tailscaleSession) prepareAccess(req TailscaleAccess, host TailscaleAcce
 	if (req.Exit || len(g.routes) > 0) && (host.AllowForward == nil || host.DialForward == nil) {
 		return nil, errAccessDenied
 	}
+	if err := g.preparePassthrough(); err != nil {
+		return nil, err
+	}
 	g.ctx, g.cancel = context.WithCancel(s.ctx)
 	return g, nil
 }
 
-func stunReservedPort(s *tailscaleSession) uint16 {
-	if !s.option.DERPOnly {
-		return s.server.Sys().MagicSock.Get().LocalPort()
+var tailnetListeners sync.Map
+
+func isTailscaleListener(port uint16) bool {
+	found := false
+	tailnetListeners.Range(func(k, _ any) bool {
+		found = stunReservedPort(k.(*tailscaleSession), port)
+		return !found
+	})
+	return found
+}
+
+func stunReservedPort(s *tailscaleSession, port uint16) bool {
+	if port == 0 || s.option.DERPOnly {
+		return false
 	}
-	return 0
+	sock := s.server.Sys().MagicSock.Get()
+	return port == sock.LocalPort() || port == sock.LocalPort6()
 }
 
 func (s *tailscaleSession) advertise(ctx context.Context, g *accessGrant) error {
@@ -266,12 +289,48 @@ func (s *tailscaleSession) revoke(owner uint64) error {
 		return nil
 	}
 	if old != nil {
-		old.cancel()
+		old.stop()
 	}
 	return s.withdrawLocked()
 }
 
+func (s *tailscaleSession) reserveServices(ctx context.Context, grant *accessGrant) error {
+	ns, err := s.server.Netstack(ctx)
+	if err != nil {
+		return errAccessDenied
+	}
+	held := s.access.reservations
+	next := make(map[uint16]func(), len(grant.ports))
+	for port := range grant.ports {
+		if held[port] != nil {
+			next[port] = held[port]
+			continue
+		}
+		release, err := ns.ReserveIngressPort(port)
+		if err != nil {
+			for p, free := range next {
+				if held[p] == nil {
+					free()
+				}
+			}
+			return errAccessDenied
+		}
+		next[port] = release
+	}
+	for p, free := range held {
+		if next[p] == nil {
+			free()
+		}
+	}
+	s.access.reservations = next
+	return nil
+}
+
 func (s *tailscaleSession) withdrawLocked() error {
+	for _, free := range s.access.reservations {
+		free()
+	}
+	s.access.reservations = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	err := s.advertise(ctx, nil)
@@ -312,14 +371,25 @@ func (t *Tailscale) SetAccess(ctx context.Context, stateDir, controlURL string, 
 	if err != nil {
 		return err
 	}
+	if err := s.reserveServices(ctx, grant); err != nil {
+		grant.cancel()
+		return err
+	}
 	s.access.nonce = ""
 	if old := s.access.current.Swap(nil); old != nil {
-		old.cancel()
+		old.stop()
 	}
 	err = s.advertise(ctx, grant)
+	if err == nil && !grant.validFor(s) {
+		err = errAccessDenied
+	}
 	if err != nil || ctx.Err() != nil || s.ctx.Err() != nil {
 		grant.cancel()
 		return errors.Join(err, ctx.Err(), s.ctx.Err(), s.withdrawLocked())
+	}
+	if !grant.startPassthrough(s) {
+		grant.stop()
+		return errors.Join(errAccessDenied, s.withdrawLocked())
 	}
 	s.access.current.Store(grant)
 	return nil
@@ -372,6 +442,10 @@ type accessFlow struct {
 	src, dst       netip.AddrPort
 	proto          ipproto.Proto
 	local, peerDNS bool
+	routeMu        sync.Mutex
+	routeCheck     time.Time
+	checked        bool
+	epoch, version uint64
 }
 
 func (f *accessFlow) permitted() bool {
@@ -388,8 +462,8 @@ func (f *accessFlow) permitted() bool {
 	if !g.owns(self) {
 		return false
 	}
-	peer, _, ok := s.server.IngressBackend().WhoIs("", netip.AddrPortFrom(src, 0))
-	if !ok || !validNode(peer) || peer.StableID() != id.id || peer.Key() != id.key || !hasNodeIP(peer, src) {
+	peer, current := s.server.IngressBackend().IngressPeer(src)
+	if current != id || !validNode(peer) {
 		return false
 	}
 	rules := s.server.Sys().Engine.Get().GetFilter()
@@ -411,7 +485,7 @@ func (f *accessFlow) permitted() bool {
 			}
 			return rules.CheckTCP(src, probe, 53) == filter.Accept
 		}
-		if !g.ports[port] || port == stunReservedPort(s) {
+		if !g.ports[port] || stunReservedPort(s, port) || f.proto == ipproto.UDP && isTailscaleListener(port) || port != 53 && g.host.PortReserved != nil && g.host.PortReserved(port) {
 			return false
 		}
 	} else if !g.forward(self, dst) {
@@ -442,14 +516,14 @@ func (s *tailscaleSession) installIngress() {
 	s.access.slots = make(chan struct{}, 128)
 	s.server.RegisterFallbackTCPHandler(func(src, dst netip.AddrPort) (func(net.Conn), bool) {
 		f := s.inbound(src, dst, ipproto.TCP)
-		if f == nil {
+		if f == nil || f.local && f.g.raw.selected(f.proto, dst.Port()) {
 			return nil, true
 		}
 		return f.serve, true
 	})
 	s.server.RegisterFallbackUDPHandler(func(src, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool) {
 		f := s.inbound(src, dst, ipproto.UDP)
-		if f == nil {
+		if f == nil || f.local && f.g.raw.selected(f.proto, dst.Port()) {
 			return nil, true
 		}
 		return func(c nettype.ConnPacketConn) { f.serve(c) }, true

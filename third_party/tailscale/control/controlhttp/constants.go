@@ -68,7 +68,8 @@ type Dialer struct {
 	// Dialer is the dialer used to make outbound connections.
 	//
 	// If not specified, this defaults to net.Dialer.DialContext.
-	Dialer netx.DialFunc
+	Dialer        netx.DialFunc
+	NoSystemProxy bool
 
 	// DNSCache is the caching Resolver used by this Dialer.
 	//

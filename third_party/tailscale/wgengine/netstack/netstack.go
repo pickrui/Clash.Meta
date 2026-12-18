@@ -26,6 +26,7 @@ import (
 	"github.com/metacubex/gvisor/pkg/tcpip/header"
 	"github.com/metacubex/gvisor/pkg/tcpip/network/ipv4"
 	"github.com/metacubex/gvisor/pkg/tcpip/network/ipv6"
+	"github.com/metacubex/gvisor/pkg/tcpip/ports"
 	"github.com/metacubex/gvisor/pkg/tcpip/stack"
 	"github.com/metacubex/gvisor/pkg/tcpip/transport/icmp"
 	"github.com/metacubex/gvisor/pkg/tcpip/transport/tcp"
@@ -211,6 +212,7 @@ type Impl struct {
 	// It can only be set before calling Start.
 	ProcessSubnets  bool
 	RestrictIngress bool
+	PeerIngress     func([]byte) bool
 
 	ipstack   *stack.Stack
 	linkEP    *linkEndpoint
@@ -1435,6 +1437,10 @@ func (ns *Impl) injectInbound(p *packet.Parsed, t *tstun.Wrapper, gro *gro.GRO) 
 		return filter.DropSilently, gro
 	}
 
+	if ns.RestrictIngress && ns.PeerIngress != nil && ns.isLocalIP(destIP) && ns.PeerIngress(p.Buffer()) {
+		return filter.DropSilently, gro
+	}
+
 	// If this is an echo request and we're a subnet router, handle pings
 	// ourselves instead of forwarding the packet on.
 	pingIP, handlePing := ns.shouldHandlePing(p)
@@ -2466,4 +2472,27 @@ func windowsPingOutputIsSuccess(ip netip.Addr, b []byte) bool {
 		}
 	}
 	return false
+}
+
+// ReserveIngressPort excludes a service from both ephemeral allocators. The
+// forwarders still register exact inbound tuples, never a wildcard listener.
+func (ns *Impl) ReserveIngressPort(port uint16) (func(), error) {
+	if !ns.RestrictIngress || port == 0 {
+		return nil, errors.New("unavailable ingress port")
+	}
+	reservations := make([]ports.Reservation, 0, 2)
+	release := func() {
+		for _, r := range reservations {
+			ns.ipstack.ReleasePort(r)
+		}
+	}
+	for _, proto := range []tcpip.TransportProtocolNumber{tcp.ProtocolNumber, udp.ProtocolNumber} {
+		r := ports.Reservation{Networks: []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber, ipv6.ProtocolNumber}, Transport: proto, Port: port}
+		if _, err := ns.ipstack.ReservePort(ns.ipstack.SecureRNG(), r, nil); err != nil {
+			release()
+			return nil, errors.New("ingress port in use")
+		}
+		reservations = append(reservations, r)
+	}
+	return release, nil
 }

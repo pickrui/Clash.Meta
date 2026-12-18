@@ -248,6 +248,7 @@ type tailscaleSession struct {
 
 	access        sessionAccess
 	exitMu        sync.Mutex
+	activeExit    tailcfg.StableNodeID
 	firstDial     sync.Once
 	peers         atomic.Pointer[peerIndex]
 	routes        atomic.Pointer[tailnet.Routes]
@@ -315,11 +316,13 @@ func (s *tailscaleSession) start() (startedNow bool, err error) {
 	}
 	s.started = true
 	s.server = s.newServer(s.authKey)
+	s.server.PeerIngress = s.receivePeerPacket
 	if err = s.server.Start(); err != nil {
 		s.failLocked(err)
 		return true, err
 	}
 	s.serverRunning = true
+	tailnetListeners.Store(s, struct{}{})
 	s.installIngress()
 	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
@@ -366,6 +369,7 @@ func (s *tailscaleSession) closeLocked(reason error) {
 	s.routes.Store(nil)
 	if s.serverRunning {
 		s.serverRunning = false
+		tailnetListeners.Delete(s)
 		if err := s.server.Close(); err != nil {
 			log.Warnln("[Tailscale] close %s: %v", s.stateDir, err)
 		}
@@ -440,6 +444,15 @@ func (s *tailscaleSession) applyPrefs(ctx context.Context) error {
 	return err
 }
 
+func hasExitAddress(p *ipnstate.PeerStatus) bool {
+	for _, addr := range p.TailscaleIPs {
+		if addr.IsValid() && !addr.IsUnspecified() && addr.Zone() == "" {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveTailnetExit(selector string, status *ipnstate.Status) tailcfg.StableNodeID {
 	wanted := tailnet.NormalizeName(strings.TrimSpace(selector))
 	if wanted == "" || wanted == "none" {
@@ -449,7 +462,7 @@ func resolveTailnetExit(selector string, status *ipnstate.Status) tailcfg.Stable
 	var selected *ipnstate.PeerStatus
 	suffix := tailscaleMagicDNSSuffix(status)
 	for _, p := range status.Peer {
-		if p == nil || !p.ExitNodeOption || p.ID == "" {
+		if p == nil || !p.ExitNodeOption || p.ID == "" || !hasExitAddress(p) {
 			continue
 		}
 		name := tailnet.NormalizeName(p.DNSName)
@@ -503,13 +516,27 @@ func (s *tailscaleSession) applyExitNodePrefs(ctx context.Context) error {
 	}
 	lan := id != "" && s.option.ExitNodeAllowLANAccess != nil && *s.option.ExitNodeAllowLANAccess
 	if prefs.ExitNodeID == id && !prefs.ExitNodeIP.IsValid() && prefs.ExitNodeAllowLANAccess == lan && prefs.AutoExitNode == "" {
+		s.recordExit(id)
 		return nil
 	}
 	mp := &ipn.MaskedPrefs{ExitNodeIDSet: true, ExitNodeIPSet: true, AutoExitNodeSet: true, ExitNodeAllowLANAccessSet: true}
 	mp.ExitNodeID = id
 	mp.ExitNodeAllowLANAccess = lan
 	_, err = lc.EditPrefs(ctx, mp)
+	if err == nil {
+		s.recordExit(id)
+	}
 	return err
+}
+
+func (s *tailscaleSession) recordExit(id tailcfg.StableNodeID) {
+	if s.activeExit == id {
+		return
+	}
+	s.activeExit = id
+	if TailscaleExitChanged != nil {
+		TailscaleExitChanged()
+	}
 }
 
 func (s *tailscaleSession) watchRoutes() {
@@ -578,7 +605,7 @@ func (s *tailscaleSession) updateRoutes() {
 	if err != nil {
 		return
 	}
-	if g := s.access.current.Load(); g != nil && (status.BackendState != ipn.Running.String() || status.Self == nil || status.Self.ID != g.self.id || status.Self.Expired || !g.owns(s.localNode())) {
+	if g := s.access.current.Load(); g != nil && (status.BackendState != ipn.Running.String() || status.Self == nil || status.Self.ID != g.self.id || status.Self.Expired || !g.validFor(s)) {
 		_ = s.revoke(g.owner)
 	}
 	s.trackPeers(status, observed)
@@ -587,6 +614,11 @@ func (s *tailscaleSession) updateRoutes() {
 		dns = nm.DNS
 	}
 	s.routes.Store(tailnetRoutes(status, s.option.AcceptRoutes != nil && *s.option.AcceptRoutes, s.option.MagicDNSShortName != nil && *s.option.MagicDNSShortName, dns))
+	if tailscaleExitNodeNeedsStatus(s.option) && status.BackendState != ipn.Running.String() {
+		s.exitMu.Lock()
+		s.recordExit("")
+		s.exitMu.Unlock()
+	}
 	if tailscaleExitNodeNeedsStatus(s.option) && status.BackendState == ipn.Running.String() {
 		if err := s.applyExitNodePrefs(ctx); err != nil && ctx.Err() == nil {
 			log.Warnln("[Tailscale] refresh exit: %v", err)
@@ -763,6 +795,7 @@ func tailscaleSessionKey(option TailscaleOption) string {
 		TFO                    bool
 		MPTCP                  bool
 		Interface              string
+		BindInterface          string
 		RoutingMark            int
 		IPVersion              C.DNSPrefer
 		DialerProxy            string
@@ -780,10 +813,35 @@ func tailscaleSessionKey(option TailscaleOption) string {
 		option.TFO,
 		option.MPTCP,
 		option.Interface,
+		option.BindInterface,
 		option.RoutingMark,
 		option.IPVersion,
 		option.DialerProxy,
 		hostNode,
 	})
 	return string(key)
+}
+
+func NotifyTailscaleNetworkChange() {
+	InvalidateTailscalePassthrough()
+	p := tailscaleSessions
+	p.mu.Lock()
+	active := make([]*tailscaleSession, 0, len(p.byDir))
+	for _, s := range p.byDir {
+		active = append(active, s)
+	}
+	p.mu.Unlock()
+	for _, s := range active {
+		s.mu.Lock()
+		if s.serverRunning && !s.isClosed() {
+			sys := s.server.Sys()
+			if monitor, ok := sys.NetMon.GetOK(); ok {
+				monitor.InjectEvent()
+			}
+			if conn, ok := sys.MagicSock.GetOK(); ok {
+				conn.MobileLinkChanged()
+			}
+		}
+		s.mu.Unlock()
+	}
 }

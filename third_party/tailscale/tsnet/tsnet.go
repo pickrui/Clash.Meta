@@ -305,11 +305,13 @@ type Server struct {
 	DERPOnly             bool
 	LocalEndpointAllowed func(netip.Addr) bool
 	RestrictIngress      bool
+	PeerIngress          func([]byte) bool
 	TailnetResolvers     []string
 
 	// SystemDialer optionally specifies how tsnet dials non-Tailscale
 	// infrastructure such as control, DERP, and logtail.
-	SystemDialer netx.DialFunc
+	SystemDialer  netx.DialFunc
+	ControlDialer netx.DialFunc
 
 	// SystemPacketListener optionally specifies how tsnet opens UDP sockets
 	// for non-Tailscale infrastructure such as STUN and peer paths.
@@ -783,7 +785,7 @@ func (s *Server) getAuthKey() string {
 }
 
 func (s *Server) getControlURL() string {
-	if v := s.ControlURL; v != "" {
+	if v := s.ControlURL; v != "" || s.RestrictIngress {
 		return v
 	}
 	return os.Getenv("TS_CONTROL_URL")
@@ -901,6 +903,7 @@ func (s *Server) start() (reterr error) {
 
 	s.dialer = &tsdial.Dialer{Logf: tsLogf} // mutated below (before used)
 	s.dialer.SystemDialer = s.SystemDialer
+	s.dialer.ControlDialer = s.ControlDialer
 	s.dialer.SystemPacketListener = s.SystemPacketListener
 	s.dialer.LookupHook = s.LookupHook
 	s.dialer.SetBus(sys.Bus.Get())
@@ -944,6 +947,7 @@ func (s *Server) start() (reterr error) {
 		ns.CheckLocalTransportEndpoints = true
 	}
 	ns.RestrictIngress = s.RestrictIngress
+	ns.PeerIngress = s.PeerIngress
 	ns.GetTCPHandlerForFlow = s.getTCPHandlerForFlow
 	ns.GetUDPHandlerForFlow = s.getUDPHandlerForFlow
 	s.netstack = ns
@@ -1000,6 +1004,7 @@ func (s *Server) start() (reterr error) {
 	s.logf("tsnet starting with hostname %q, varRoot %q", s.hostname, s.rootPath)
 	s.lb = lb
 	if s.RestrictIngress {
+		lb.RestrictPeerSources()
 		lb.TailnetResolvers = append([]string{}, s.TailnetResolvers...)
 	}
 	if err := ns.Start(lb); err != nil {
@@ -1025,7 +1030,7 @@ func (s *Server) start() (reterr error) {
 		return fmt.Errorf("starting backend: %w", err)
 	}
 	st := lb.State()
-	if st == ipn.NeedsLogin || envknob.Bool("TSNET_FORCE_LOGIN") {
+	if st == ipn.NeedsLogin || !s.RestrictIngress && envknob.Bool("TSNET_FORCE_LOGIN") {
 		s.logf("LocalBackend state is %v; running StartLoginInteractive...", st)
 		if err := s.lb.StartLoginInteractive(s.shutdownCtx); err != nil {
 			return fmt.Errorf("StartLoginInteractive: %w", err)
@@ -1033,7 +1038,9 @@ func (s *Server) start() (reterr error) {
 	} else if authKey != "" {
 		s.logf("Authkey is set; but state is %v. Ignoring authkey. Re-run with TSNET_FORCE_LOGIN=1 to force use of authkey.", st)
 	}
-	go s.printAuthURLLoop()
+	if !s.RestrictIngress {
+		go s.printAuthURLLoop()
+	}
 
 	// Run the localapi handler, to allow fetching LetsEncrypt certs.
 	lah := localapi.NewHandler(localapi.HandlerConfig{
@@ -1063,6 +1070,9 @@ func (s *Server) start() (reterr error) {
 }
 
 func (s *Server) resolveAuthKey() (string, error) {
+	if s.RestrictIngress {
+		return s.AuthKey, nil
+	}
 	authKey := s.getAuthKey()
 	var err error
 	// Try to use an OAuth secret to generate an auth key if that functionality

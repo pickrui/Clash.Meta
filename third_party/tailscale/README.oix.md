@@ -1,12 +1,14 @@
-# Local Tailscale patch
+# Embedded Tailscale integration
 
 Source: `github.com/metacubex/tailscale v0.0.0-20260821153257-ff0ecd818181`, upstream commit
 `ff0ecd81818198276db45f60d6912b4ef518fac4`, module checksum
 `h1:hWsSSzuCHe+WvPV1zhoJ8gXTXbp/5nhpPKxtpqgIXu0=`.
-The module is copied unchanged from the Go module cache, with its sources, tests and license.
+The embedded module retains its upstream sources, tests and license with the local adaptations described below.
 Both `core/go.mod` and `core/Clash.Meta/go.mod` replace this dependency.
 
-The only runtime change is in `derp/derphttp/derphttp_client.go`: `DialRegionTLS` closes the
+Restricted tsnet sessions bind admission to unique WireGuard host addresses, reserve virtual service ports, and use explicit control and login settings. A mobile network change refreshes direct endpoints and reconnects active DERP sessions. Control and relay dials have separate callbacks even if the control plane and DERP share an address. Local endpoints advertise each family’s actual UDP port.
+
+Another runtime change is in `derp/derphttp/derphttp_client.go`: `DialRegionTLS` closes the
 connection when it fails. When STUN gets no answer, netcheck measures every DERP region over
 HTTPS through this function. A handshake that fails (reset, EOF, refused certificate) used to
 leave the socket open. Upstream Tailscale dials these probes with a plain `net.Dialer`, so a
@@ -22,3 +24,13 @@ go test -race -count=1 -run '^TestDialRegionTLSClosesConnOnFailure$' github.com/
 
 `TestTailscaleFixtureNetcheckClosesFailedProbes` in `adapter/outbound` covers the path end to end.
 Retire this local replacement when a compatible upstream release includes the fix.
+
+## TUN service passthrough
+
+The restricted tsnet integration can consume individually authorized local service packets after WireGuard and input filtering, before the netstack handler. `SendPeerReply` uses the filtered outbound queue and rechecks a queued reply at dequeue. The ordinary loopback handlers still serve authorized ports outside the selection.
+
+Both inbound service access and TUN passthrough default to off. A local grant selects up to 64 distinct service ports (1–65535). An empty passthrough list selects TCP 5900 and UDP 5900–5909 within that grant. A list of individual ports or ranges replaces both defaults. DNS 53, PeerAPI 46152 and protected listeners stay reserved. A listener on another network conflicts only with UDP. An inbound UDP source of 53 cannot establish a passthrough flow.
+
+New TCP SYNs and first UDP packets use the original addresses and ports for service policy. A rejection, including a selected reject group, prevents injection and loopback fallback. Return traffic requires a successful device write and a current grant. Revoked tuples are quarantined for 120 seconds. Network changes invalidate active grants. Aggregated TCP replies respect both the negotiated MSS and a 1280-byte MTU. Fragments, IPv4 options and oversized UDP are unsupported. Desktop needs automatic routing and an active return path. Android requires installed VPN routes without per-app filtering.
+
+The outbound fixture `TestTailscaleFixtureRawPorts` uses two peers and a separate gVisor stack in place of the operating system. The Concord driver tests cover the virtual device and its write acknowledgements. A test of a real OS TUN needs an isolated device.

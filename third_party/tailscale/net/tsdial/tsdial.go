@@ -81,7 +81,8 @@ type Dialer struct {
 	LookupHook dnscache.LookupHookFunc
 
 	// SystemDialer optionally specifies how non-Tailscale connections are dialed.
-	SystemDialer netx.DialFunc
+	SystemDialer  netx.DialFunc
+	ControlDialer netx.DialFunc
 
 	// SystemPacketListener optionally specifies how non-Tailscale packet sockets
 	// are opened.
@@ -533,8 +534,20 @@ func (d *Dialer) SetSystemDialerForTest(fn netx.DialFunc) {
 // connections if the default interface changes. It is used to connect to
 // Control and (in the future, as of 2022-04-27) DERPs..
 func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.systemDial(ctx, network, addr, d.SystemDialer)
+}
+
+func (d *Dialer) ControlDial(ctx context.Context, network, addr string) (net.Conn, error) {
+	dial := d.ControlDialer
+	if dial == nil {
+		dial = d.SystemDialer
+	}
+	return d.systemDial(ctx, network, addr, dial)
+}
+
+func (d *Dialer) systemDial(ctx context.Context, network, addr string, dial netx.DialFunc) (net.Conn, error) {
 	d.mu.Lock()
-	if d.netMon == nil && d.sysDialForTest == nil && d.SystemDialer == nil {
+	if d.netMon == nil && d.sysDialForTest == nil && dial == nil {
 		d.mu.Unlock()
 		if testenv.InTest() {
 			panic("SystemDial requires a netmon.Monitor; call SetNetMon first")
@@ -551,8 +564,8 @@ func (d *Dialer) SystemDial(ctx context.Context, network, addr string) (net.Conn
 	var err error
 	if d.sysDialForTest != nil {
 		c, err = d.sysDialForTest(ctx, network, addr)
-	} else if d.SystemDialer != nil {
-		c, err = d.SystemDialer(ctx, network, addr)
+	} else if dial != nil {
+		c, err = dial(ctx, network, addr)
 	} else {
 		d.netnsDialerOnce.Do(func() {
 			d.netnsDialer = netns.NewDialer(d.logf, d.netMon)

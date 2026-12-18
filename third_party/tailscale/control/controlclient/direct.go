@@ -351,7 +351,9 @@ func NewDirect(opts Options) (*Direct, error) {
 	var interceptedDial *atomic.Bool
 	if httpc == nil {
 		tr := netutil.NewDefaultTransport()
-		if buildfeatures.HasUseProxy {
+		if opts.Dialer.ControlDialer != nil {
+			tr.Proxy = nil
+		} else if buildfeatures.HasUseProxy {
 			tr.Proxy = feature.HookProxyFromEnvironment.GetOrNil()
 			if f, ok := feature.HookProxySetTransportGetProxyConnectHeader.GetOk(); ok {
 				f(tr)
@@ -365,7 +367,7 @@ func NewDirect(opts Options) (*Direct, error) {
 		}
 		tr.TLSClientConfig = tlsdial.ConfigWithLogf(opts.HealthTracker, tr.TLSClientConfig, opts.Logf)
 		var dialFunc netx.DialFunc
-		dialFunc, interceptedDial = makeScreenTimeDetectingDialFunc(opts.Dialer.SystemDial)
+		dialFunc, interceptedDial = makeScreenTimeDetectingDialFunc(opts.Dialer.ControlDial)
 		tr.DialContext = dnscache.Dialer(dialFunc, dnsCache)
 		tr.DialTLSContext = dnscache.TLSDialer(dialFunc, dnsCache, tr.TLSClientConfig)
 		tr.ForceAttemptHTTP2 = true

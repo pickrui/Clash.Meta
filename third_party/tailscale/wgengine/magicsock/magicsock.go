@@ -1439,26 +1439,30 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		return true
 	})
 
-	if localAddr := c.pconn4.LocalAddr(); localAddr.IP.IsUnspecified() {
-		ips, loopback, err := netmon.LocalAddresses()
-		if err != nil {
-			return nil, err
+	var localIPs []netip.Addr
+	for family, localAddr := range []*net.UDPAddr{c.pconn4.LocalAddr(), c.pconn6.LocalAddr()} {
+		if localAddr == nil || localAddr.Port == 0 {
+			continue
 		}
-		if len(ips) == 0 && len(eps) == 0 {
-			// Only include loopback addresses if we have no
-			// interfaces at all to use as endpoints and don't
-			// have a public IPv4 or IPv6 address. This allows
-			// for localhost testing when you're on a plane and
-			// offline, for example.
-			ips = loopback
+		if !localAddr.IP.IsUnspecified() {
+			addAddr(ipp(localAddr.String()), tailcfg.EndpointLocal)
+			continue
 		}
-		for _, ip := range ips {
-			addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
+		if localIPs == nil {
+			ips, loopback, err := netmon.LocalAddresses()
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 && len(eps) == 0 {
+				ips = loopback
+			}
+			localIPs = ips
 		}
-	} else {
-		// Our local endpoint is bound to a particular address.
-		// Do not offer addresses on other local interfaces.
-		addAddr(ipp(localAddr.String()), tailcfg.EndpointLocal)
+		for _, ip := range localIPs {
+			if ip.Is4() == (family == 0) {
+				addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
+			}
+		}
 	}
 
 	// Note: the endpoints are intentionally returned in priority order,
@@ -1517,6 +1521,8 @@ func (c *Conn) LocalPort() uint16 {
 	laddr := c.pconn4.LocalAddr()
 	return uint16(laddr.Port)
 }
+
+func (c *Conn) LocalPort6() uint16 { return c.pconn6.Port() }
 
 var errNetworkDown = errors.New("magicsock: network down")
 

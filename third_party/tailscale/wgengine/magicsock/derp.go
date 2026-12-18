@@ -891,15 +891,24 @@ func (c *Conn) closeAllDerpLocked(why string) {
 
 // DebugBreakDERPConns breaks all DERP connections for debug/testing reasons.
 func (c *Conn) DebugBreakDERPConns() error {
+	c.reconnectDERP("debug-break-derp")
+	return nil
+}
+
+func (c *Conn) MobileLinkChanged() {
+	c.Rebind()
+	c.reconnectDERP("mobile-link-change")
+	c.ReSTUN("mobile-link-change")
+}
+
+func (c *Conn) reconnectDERP(reason string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.activeDerp) == 0 {
-		c.logf("magicsock: DebugBreakDERPConns: no active DERP connections")
-		return nil
+		return
 	}
-	c.closeAllDerpLocked("debug-break-derp")
+	c.closeAllDerpLocked(reason)
 	c.startDerpHomeConnectLocked()
-	return nil
 }
 
 // maybeCloseDERPsOnRebind, in response to a rebind, closes all

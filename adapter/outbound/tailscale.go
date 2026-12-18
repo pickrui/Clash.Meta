@@ -161,10 +161,23 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 			continue
 		}
 		addr, err := netip.ParseAddr(v)
-		if err != nil || addr.Zone() != "" || !addr.IsGlobalUnicast() {
+		var port uint16
+		if err != nil {
+			pair, e := netip.ParseAddrPort(v)
+			if e != nil || pair.Port() == 0 {
+				return nil, errors.New("invalid tailscale dns-server")
+			}
+			addr, port = pair.Addr(), pair.Port()
+		}
+		addr = addr.Unmap()
+		if addr.Zone() != "" || !addr.IsGlobalUnicast() {
 			return nil, errors.New("invalid tailscale dns-server")
 		}
-		servers = append(servers, addr.Unmap().String())
+		server := addr.String()
+		if port != 0 {
+			server = netip.AddrPortFrom(addr, port).String()
+		}
+		servers = append(servers, server)
 	}
 	option.DNSServers = servers
 	option.ExitNode = strings.TrimSpace(option.ExitNode)
@@ -212,10 +225,22 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	return outbound, nil
 }
 
+func tailnetLogMessage(format string, args ...any) string {
+	msg := fmt.Sprintf(format, args...)
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "://") || strings.Contains(lower, "tskey-") || strings.Contains(lower, "authurl") {
+		return ""
+	}
+	return msg
+}
+
 // serverFactory must not capture the outbound: a pooled session outlives the
 // config that created it, and the outbound's finalizer releases the session.
 func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 	option := t.option
+	if option.ControlURL == "" {
+		option.ControlURL = ipn.DefaultControlURL
+	}
 	systemDialer := t.dialer
 	physical := option.Interface != "" && option.DialerProxy == "" && option.DialerForAPI == nil
 	var localEndpoint func(netip.Addr) bool
@@ -237,6 +262,9 @@ func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 			authKey = option.AuthKey
 		}
 		controlOption := option
+		if option.BindInterface != "" && option.DialerProxy == "" {
+			controlOption.Interface = ""
+		}
 		if option.UnderlyingProxy != "" {
 			controlOption.DialerProxy = ""
 			controlOption.Interface = ""
@@ -254,12 +282,8 @@ func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 			RestrictIngress:      true,
 			LocalEndpointAllowed: localEndpoint,
 			TailnetResolvers:     option.DNSServers,
-			SystemDialer: func(ctx context.Context, network, address string) (net.Conn, error) {
-				log.Debugln("[Tailscale](%s) SystemDialer: start dial %s %s", option.Name, network, address)
-				conn, err := control.DialContext(ctx, network, address)
-				log.Debugln("[Tailscale](%s) SystemDialer: finish dial %s %s, err: %v", option.Name, network, address, err)
-				return conn, err
-			},
+			SystemDialer:         systemDialer.DialContext,
+			ControlDialer:        control.DialContext,
 			SystemPacketListener: func(ctx context.Context, network, address string) (net.PacketConn, error) {
 				log.Debugln("[Tailscale](%s) SystemPacketListener: start listen %s %s", option.Name, network, address)
 				pc, err := systemDialer.ListenPacket(ctx, network, address, netip.AddrPort{})
@@ -281,14 +305,17 @@ func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 					ips, err = resolver.LookupIPWithResolver(ctx, host, resolver.ProxyServerHostResolver.Load())
 				}
 				log.Debugln("[Tailscale](%s) LookupHook: finish lookup %s, ips: %v, err: %v", option.Name, host, ips, err)
-				control.learn(host, ips)
 				return ips, err
 			},
 			UserLogf: func(format string, args ...any) {
-				log.Infoln("[Tailscale](%s) %s", option.Name, fmt.Sprintf(format, args...))
+				if msg := tailnetLogMessage(format, args...); msg != "" {
+					log.Infoln("[Tailscale](%s) %s", option.Name, msg)
+				}
 			},
 			Logf: func(format string, args ...any) {
-				log.Debugln("[Tailscale](%s) %s", option.Name, fmt.Sprintf(format, args...))
+				if msg := tailnetLogMessage(format, args...); msg != "" {
+					log.Debugln("[Tailscale](%s) %s", option.Name, msg)
+				}
 			},
 		}
 	}

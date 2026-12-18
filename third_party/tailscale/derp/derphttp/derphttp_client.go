@@ -753,7 +753,7 @@ func (c *Client) dialNode(ctx context.Context, n *tailcfg.DERPNode) (net.Conn, e
 			Path:   "/", // unused
 		},
 	}
-	if buildfeatures.HasUseProxy {
+	if c.dialer == nil && buildfeatures.HasUseProxy {
 		if proxyFromEnv, ok := feature.HookProxyFromEnvironment.GetOk(); ok {
 			if proxyURL, err := proxyFromEnv(proxyReq); err == nil && proxyURL != nil {
 				return c.dialNodeUsingProxy(ctx, n, proxyURL)

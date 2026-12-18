@@ -10,37 +10,33 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 
 	C "github.com/metacubex/mihomo/constant"
 
 	"github.com/metacubex/tailscale/ipn"
 )
 
+var HostTailscaleControl func(context.Context, string, string, string) (net.Conn, error)
+
 var (
 	errTailscaleControlLoop = errors.New("tailscale control traffic cannot route through a tailnet")
 	errTailscaleControlSelf = errors.New("tailscale control server lies in its own routes")
 )
 
-// tailscaleControlRoute sends a network's control connections through the
-// profile's rules, as an app's connection to that server would go, so a
-// control server blocked on the direct path is reached like other sites. DERP
-// and peer traffic keep the system dialer. tsnet dials resolved addresses, so
-// the server is recognized by the addresses its own lookups returned.
+// Control and DERP can share a host, port and IP. The caller selects the route before DNS.
 type tailscaleControlRoute struct {
-	host    string
-	rules   C.RuleDialer
-	proxies interface{ Proxies() map[string]C.Proxy }
-	system  C.Dialer
-
-	mu    sync.Mutex
-	addrs map[netip.Addr]struct{}
+	host     string
+	rules    C.RuleDialer
+	hostDial func(context.Context, string, string, string) (net.Conn, error)
+	proxies  interface{ Proxies() map[string]C.Proxy }
+	system   C.Dialer
 }
 
 func newTailscaleControlRoute(option TailscaleOption, system C.Dialer) *tailscaleControlRoute {
-	route := &tailscaleControlRoute{system: system, addrs: map[netip.Addr]struct{}{}}
+	route := &tailscaleControlRoute{system: system}
 	// An explicit dialer or egress keeps all of the network's traffic on it.
 	if option.DialerProxy == "" && option.DialerForAPI == nil && option.Interface == "" && option.RoutingMark == 0 {
+		route.hostDial = HostTailscaleControl
 		route.rules, _ = option.NewTunnel().(C.RuleDialer)
 		route.proxies, _ = option.NewTunnel().(interface{ Proxies() map[string]C.Proxy })
 	}
@@ -51,25 +47,10 @@ func newTailscaleControlRoute(option TailscaleOption, system C.Dialer) *tailscal
 	if u, err := url.Parse(controlURL); err == nil {
 		route.host = strings.ToLower(u.Hostname())
 	}
-	if addr, err := netip.ParseAddr(route.host); err == nil {
-		route.addrs[addr.Unmap()] = struct{}{}
+	if _, err := netip.ParseAddr(route.host); err == nil {
 		route.host = ""
 	}
 	return route
-}
-
-func (r *tailscaleControlRoute) learn(host string, addrs []netip.Addr) {
-	if r.host == "" || !strings.EqualFold(strings.TrimSuffix(host, "."), r.host) {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.addrs)+len(addrs) > 64 {
-		clear(r.addrs)
-	}
-	for _, addr := range addrs {
-		r.addrs[addr.Unmap()] = struct{}{}
-	}
 }
 
 func (r *tailscaleControlRoute) destination(address string) *C.Metadata {
@@ -84,28 +65,23 @@ func (r *tailscaleControlRoute) destination(address string) *C.Metadata {
 	metadata := &C.Metadata{Host: r.host, DstPort: uint16(port)}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.Unmap()
-		r.mu.Lock()
-		_, ok := r.addrs[addr]
-		r.mu.Unlock()
-		if !ok {
-			return nil
-		}
 		metadata.DstIP = addr
 		return metadata
 	}
-	if r.host == "" || !strings.EqualFold(host, r.host) {
-		return nil
-	}
+	metadata.Host = strings.TrimSuffix(host, ".")
 	return metadata
 }
 
 func (r *tailscaleControlRoute) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	var metadata *C.Metadata
-	if r.rules != nil && strings.HasPrefix(network, "tcp") {
+	if (r.rules != nil || r.hostDial != nil) && strings.HasPrefix(network, "tcp") {
 		metadata = r.destination(address)
 	}
 	if metadata == nil {
 		return r.system.DialContext(ctx, network, address)
+	}
+	if r.hostDial != nil {
+		return r.hostDial(ctx, network, address, metadata.Host)
 	}
 	conn, err := r.rules.DialTCPByRules(ctx, metadata, func(proxy C.Proxy, rule C.Rule) error {
 		if !r.reachesTailnet(proxy, metadata) {

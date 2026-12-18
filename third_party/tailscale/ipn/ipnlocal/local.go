@@ -331,6 +331,7 @@ type LocalBackend struct {
 
 	machinePrivKey key.MachinePrivate
 	tka            *tkaState // TODO(nickkhyl): move to nodeBackend
+	ingressRunning atomic.Bool
 	state          ipn.State // TODO(nickkhyl): move to nodeBackend
 	capTailnetLock bool      // whether netMap contains the tailnet lock capability
 	// hostinfo is mutated in-place while mu is held.
@@ -1043,6 +1044,7 @@ func (b *LocalBackend) setStateLocked(state ipn.State) {
 		return
 	}
 	b.state = state
+	b.ingressRunning.Store(state == ipn.Running)
 	for _, f := range b.extHost.Hooks().BackendStateChange {
 		f(state)
 	}
@@ -1590,6 +1592,9 @@ func (b *LocalBackend) populatePeerStatusLocked(sb *ipnstate.StatusBuilder) {
 			})
 		}
 		peerStatusFromNode(ps, p)
+		if b.TailnetResolvers != nil {
+			ps.ExitNodeOption = buildfeatures.HasUseExitNode && tsaddr.ContainsExitRoute(p.AllowedIPs())
+		}
 
 		p4, p6 := peerAPIPorts(p)
 		if u := peerAPIURL(nodeIP(p, netip.Addr.Is4), p4); u != "" {
@@ -4544,6 +4549,9 @@ func (b *LocalBackend) setAtomicValuesFromPrefsLocked(p ipn.PrefsView) {
 		b.setTCPPortsInterceptedFromNetmapAndPrefsLocked(p)
 	}
 }
+
+// IngressRunning avoids taking the backend lock in the WireGuard packet path.
+func (b *LocalBackend) IngressRunning() bool { return b.ingressRunning.Load() }
 
 // State returns the backend state machine's current state.
 func (b *LocalBackend) State() ipn.State {
@@ -8341,6 +8349,7 @@ func (b *LocalBackend) resetForProfileChangeLocked() error {
 		return nil
 	}
 	newNode := newNodeBackend(b.ctx, b.logf, b.sys.Bus.Get())
+	newNode.restrictSources = b.currentNode().restrictSources
 	if oldNode := b.currentNodeAtomic.Swap(newNode); oldNode != nil {
 		oldNode.shutdown(errNodeContextChanged)
 	}

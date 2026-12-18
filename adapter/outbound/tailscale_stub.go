@@ -88,3 +88,8 @@ func (t *Tailscale) RevokeAccess() error                { return nil }
 func (t *Tailscale) SetAccess(context.Context, string, string, TailscaleAccess, TailscaleAccessHost) error {
 	return errTailscaleDisabled
 }
+
+func NotifyTailscaleNetworkChange()                  {}
+func InvalidateTailscalePassthrough()                {}
+func TailscaleTunResult(uint64, []byte, bool)        {}
+func TailscaleTunPacket(uint64, uint64, []byte) bool { return false }

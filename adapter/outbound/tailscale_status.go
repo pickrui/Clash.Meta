@@ -22,28 +22,41 @@ var (
 )
 
 type TailscaleAccess struct {
-	Ticket  string   `json:"ticket,omitempty"`
-	Sources []string `json:"sources"`
-	Ports   []uint16 `json:"ports"`
-	Routes  []string `json:"routes"`
-	Exit    bool     `json:"exit"`
+	Passthrough      bool     `json:"peer-passthrough,omitempty"`
+	PassthroughPorts string   `json:"peer-passthrough-ports,omitempty"`
+	Ticket           string   `json:"ticket,omitempty"`
+	Sources          []string `json:"sources"`
+	Ports            []uint16 `json:"ports"`
+	Routes           []string `json:"routes"`
+	Exit             bool     `json:"exit"`
+}
+
+type TailscaleTun struct {
+	Target  func(peer netip.Addr, service, remote uint16) (netip.Addr, uint64)
+	Deliver func(epoch, token uint64, packet []byte) bool
 }
 
 type TailscaleAccessHost struct {
-	DialForward  func(context.Context, string, string) (net.Conn, error)
-	Blocked      []uint16
-	AllowForward func(context.Context, netip.AddrPort, netip.AddrPort, bool) bool
-	Lookup       func(context.Context, string, bool) ([]netip.Addr, error)
+	Tun            *TailscaleTun
+	DialForward    func(context.Context, string, string) (net.Conn, error)
+	Blocked        []uint16
+	PortReserved   func(uint16) bool
+	ForwardVersion func() (epoch, version uint64, running bool)
+	AllowService   func(context.Context, netip.AddrPort, netip.AddrPort, bool) bool
+	AllowForward   func(context.Context, netip.AddrPort, netip.AddrPort, bool) bool
+	Lookup         func(context.Context, string, bool) ([]netip.Addr, error)
 }
 
 // TailscaleStatus is the credential-free view of one outbound's session.
 type TailscaleStatus struct {
-	PeerDNSUnavailable bool             `json:"peerDnsUnavailable,omitempty"`
-	AccessTicket       string           `json:"accessTicket,omitempty"`
-	Access             *TailscaleAccess `json:"access,omitempty"`
-	ApprovedRoutes     []string         `json:"approvedRoutes,omitempty"`
-	ExitApproved       bool             `json:"exitApproved,omitempty"`
-	ListenPort         uint16           `json:"listenPort,omitempty"`
+	PassthroughExpired   bool             `json:"-"`
+	PassthroughAvailable bool             `json:"passthroughAvailable,omitempty"`
+	PeerDNSUnavailable   bool             `json:"peerDnsUnavailable,omitempty"`
+	AccessTicket         string           `json:"accessTicket,omitempty"`
+	Access               *TailscaleAccess `json:"access,omitempty"`
+	ApprovedRoutes       []string         `json:"approvedRoutes,omitempty"`
+	ExitApproved         bool             `json:"exitApproved,omitempty"`
+	ListenPort           uint16           `json:"listenPort,omitempty"`
 	// State is an ipn.State name, or TailscaleIdle before the session starts.
 	State          string            `json:"state"`
 	AuthURL        string            `json:"authUrl,omitempty"`
@@ -96,3 +109,5 @@ func AsTailscale(proxy C.Proxy) (*Tailscale, bool) {
 	tailscale, ok := adapter.(*Tailscale)
 	return tailscale, ok
 }
+
+var TailscaleExitChanged func()
