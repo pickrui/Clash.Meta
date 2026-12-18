@@ -181,6 +181,23 @@ func requireUDPEcho(t *testing.T, ctx context.Context, tailscale *Tailscale, pee
 	t.Fatal("no UDP echo from the peer")
 }
 
+func TestTailscaleFixtureHomeDERP(t *testing.T) {
+	const authKey = "tskey-auth-fixture"
+	fixture := startTailscaleFixture(t, "-auth-key", authKey, "-no-peer")
+	useTailscaleHome(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	node := newFixtureTailscale(t, fixture, "Relay", "tailscale-networks/relay")
+	require.NoError(t, node.Login(ctx, authKey))
+	status := waitTailscaleStatus(t, ctx, node, func(st *TailscaleStatus) bool { return st.State == "Running" })
+	require.Empty(t, status.Peers)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		elapsed, err := node.PingPeers(ctx)
+		require.NoError(c, err)
+		require.Positive(c, elapsed)
+	}, 20*time.Second, 200*time.Millisecond)
+}
+
 func TestTailscaleFixtureInteractiveLogin(t *testing.T) {
 	fixture := startTailscaleFixture(t, "-require-auth")
 	useTailscaleHome(t)

@@ -318,6 +318,7 @@ func (s *tailscaleSession) start() (startedNow bool, err error) {
 	s.started = true
 	s.server = s.newServer(s.authKey)
 	s.server.PeerIngress = s.receivePeerPacket
+	s.server.PeerFilterChanged = s.peerFilterChanged
 	if err = s.server.Start(); err != nil {
 		s.failLocked(err)
 		return true, err
@@ -649,22 +650,25 @@ func tailnetRoutes(status *ipnstate.Status, acceptRoutes, shortNamesEnabled bool
 	var subnets []netip.Prefix
 	shortNames := map[string]int{}
 	localSuffix := tailscaleMagicDNSSuffix(status)
-	for _, peer := range status.Peer {
-		addrs = append(addrs, peer.TailscaleIPs...)
-		if acceptRoutes && peer.PrimaryRoutes != nil {
-			subnets = append(subnets, peer.PrimaryRoutes.AsSlice()...)
-		}
-		name := tailnet.NormalizeName(peer.DNSName)
+	addNodeName := func(raw string) {
+		name := tailnet.NormalizeName(raw)
 		if name == "" {
-			continue
+			return
 		}
 		names = append(names, name)
 		if short, suffix, ok := strings.Cut(name, "."); ok && short != "" && suffix != "" && suffix == localSuffix {
 			shortNames[short]++
 		}
 	}
+	for _, peer := range status.Peer {
+		addrs = append(addrs, peer.TailscaleIPs...)
+		if acceptRoutes && peer.PrimaryRoutes != nil {
+			subnets = append(subnets, peer.PrimaryRoutes.AsSlice()...)
+		}
+		addNodeName(peer.DNSName)
+	}
 	if status.Self != nil {
-		names = append(names, status.Self.DNSName)
+		addNodeName(status.Self.DNSName)
 	}
 	for _, rec := range dns.ExtraRecords {
 		if rec.Type != "" && rec.Type != "A" && rec.Type != "AAAA" {

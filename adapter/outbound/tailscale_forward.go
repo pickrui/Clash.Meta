@@ -91,7 +91,11 @@ func (f *accessFlow) serve(c net.Conn) {
 	}
 	address := f.dst
 	if f.local {
-		address = netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), f.dst.Port())
+		loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
+		if f.dst.Addr().Unmap().Is6() {
+			loopback = netip.IPv6Loopback()
+		}
+		address = netip.AddrPortFrom(loopback, f.dst.Port())
 	}
 	network := "tcp"
 	if f.proto == ipproto.UDP {

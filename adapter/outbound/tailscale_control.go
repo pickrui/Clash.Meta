@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -24,12 +25,21 @@ var (
 )
 
 // Control and DERP can share a host, port and IP. The caller selects the route before DNS.
+type controlScopeKey struct{}
+
 type tailscaleControlRoute struct {
-	host     string
-	rules    C.RuleDialer
-	hostDial func(context.Context, string, string, string) (net.Conn, error)
-	proxies  interface{ Proxies() map[string]C.Proxy }
-	system   C.Dialer
+	dir, sessionKey string
+	host            string
+	rules           C.RuleDialer
+	hostDial        func(context.Context, string, string, string) (net.Conn, error)
+	proxies         interface{ Proxies() map[string]C.Proxy }
+	system          C.Dialer
+}
+
+func (t *Tailscale) OwnsControl(ctx context.Context, root string) bool {
+	r, ok := ctx.Value(controlScopeKey{}).(*tailscaleControlRoute)
+	return ok && r.dir == t.option.StateDir && r.sessionKey == t.sessionKey &&
+		t.MatchesNetwork(filepath.Join(root, filepath.Base(r.dir)), t.option.ControlURL)
 }
 
 func newTailscaleControlRoute(option TailscaleOption, system C.Dialer) *tailscaleControlRoute {
@@ -81,7 +91,7 @@ func (r *tailscaleControlRoute) DialContext(ctx context.Context, network, addres
 		return r.system.DialContext(ctx, network, address)
 	}
 	if r.hostDial != nil {
-		return r.hostDial(ctx, network, address, metadata.Host)
+		return r.hostDial(context.WithValue(ctx, controlScopeKey{}, r), network, address, metadata.Host)
 	}
 	conn, err := r.rules.DialTCPByRules(ctx, metadata, func(proxy C.Proxy, rule C.Rule) error {
 		if !r.reachesTailnet(proxy, metadata) {

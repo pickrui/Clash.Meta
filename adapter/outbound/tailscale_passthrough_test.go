@@ -31,6 +31,7 @@ import (
 	"github.com/metacubex/gvisor/pkg/tcpip/transport/udp"
 	"github.com/metacubex/gvisor/pkg/waiter"
 	"github.com/metacubex/tailscale/types/ipproto"
+	"github.com/metacubex/tailscale/wgengine/filter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,6 +52,10 @@ func TestTailscalePassthroughPorts(t *testing.T) {
 	require.False(t, r.selected(ipproto.TCP, 5901))
 	require.True(t, r.selected(ipproto.UDP, 5909))
 	require.False(t, r.selected(ipproto.UDP, 5910))
+	for _, port := range []uint16{500, 4500} {
+		require.False(t, r.selected(ipproto.TCP, port))
+		require.False(t, r.selected(ipproto.UDP, port))
+	}
 	r.ports, _ = passthroughPorts("65535")
 	require.False(t, r.selected(ipproto.UDP, 5900))
 	require.True(t, r.selected(ipproto.TCP, 65535))
@@ -144,8 +149,60 @@ func TestPeerPacketMSS(t *testing.T) {
 	}
 }
 
+func testPeerIPsecPayloads(port uint16) [][]byte {
+	ike := make([]byte, 28)
+	ike[7], ike[17], ike[18], ike[19], ike[27] = 1, 0x20, 34, 8, 28
+	if port == 500 {
+		return [][]byte{ike}
+	}
+	esp := append([]byte{1, 2, 3, 4, 0, 0, 0, 1}, bytes.Repeat([]byte{0xa5}, 8193-8)...)
+	return [][]byte{append(make([]byte, 4), ike...), esp, {0xff}}
+}
+
+func testPeerIPsecTCP(t *testing.T, client, server net.Conn) {
+	t.Helper()
+	payloads := testPeerIPsecPayloads(4500)
+	for i, data := range payloads {
+		frame := binary.BigEndian.AppendUint16(nil, uint16(len(data)+2))
+		frame = append(frame, data...)
+		if i == 0 {
+			frame = append([]byte("IKETCP"), frame...)
+		}
+		from, to := client, server
+		if i == 1 {
+			from, to = server, client
+		}
+		n, err := from.Write(frame)
+		require.NoError(t, err)
+		require.Equal(t, len(frame), n)
+		got := make([]byte, n)
+		_, err = io.ReadFull(to, got)
+		require.NoError(t, err)
+		require.Equal(t, frame, got)
+	}
+}
+
+func testPeerIPsecUDP(t *testing.T, client, server net.PacketConn, dst netip.AddrPort) {
+	t.Helper()
+	for _, payload := range testPeerIPsecPayloads(dst.Port()) {
+		buf := make([]byte, len(payload)+1)
+		_, err := client.WriteTo(payload, net.UDPAddrFromAddrPort(dst))
+		require.NoError(t, err)
+		n, peer, err := server.ReadFrom(buf)
+		require.NoError(t, err)
+		require.Equal(t, client.LocalAddr().String(), peer.String())
+		require.Equal(t, payload, buf[:n])
+		_, err = server.WriteTo(payload, peer)
+		require.NoError(t, err)
+		n, from, err := client.ReadFrom(buf)
+		require.NoError(t, err)
+		require.Equal(t, dst.String(), from.String())
+		require.Equal(t, payload, buf[:n])
+	}
+}
+
 func TestTailscaleFixtureRawPorts(t *testing.T) {
-	fixture := startTailscaleFixture(t, "-auth-key", "tskey-auth-fixture")
+	fixture := startTailscaleFixture(t, "-auth-key", "tskey-auth-fixture", "-ipsec-acl")
 	useTailscaleHome(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
 	defer cancel()
@@ -188,6 +245,7 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 	var earlyCount atomic.Int32
 	answered := make(chan struct{}, 1)
 	var rejectedSyn, rejectedUDP, moveDuringCheck atomic.Bool
+	var changeACL atomic.Bool
 	hostAPI := TailscaleAccessHost{
 		ForwardVersion: func() (uint64, uint64, bool) { return 1, revision.Load(), true },
 		AllowService: func(_ context.Context, src, dst netip.AddrPort, udp bool) bool {
@@ -201,6 +259,12 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 					}
 				}
 				return false
+			}
+			if udp && dst.Port() == 500 && changeACL.Swap(false) {
+				engine := host.currentSession().server.Sys().Engine.Get()
+				restore := engine.GetFilter()
+				engine.SetFilter(filter.NewAllowNone(func(string, ...any) {}, nil))
+				engine.SetFilter(restore)
 			}
 			if udp && dst.Port() == 65535 && moveDuringCheck.Swap(false) {
 				revision.Add(1)
@@ -279,19 +343,39 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 		}
 	}()
 	defer func() { cancel(); <-done }()
-	grant := TailscaleAccess{Ticket: a.AccessTicket, Sources: b.Self.Addresses, Ports: []uint16{5900, 5909, 49152, 55000, 65535}, Passthrough: true, PassthroughPorts: "5900,5909,49152,55000,65535"}
+	grant := TailscaleAccess{Ticket: a.AccessTicket, Sources: b.Self.Addresses, Ports: []uint16{500, 4500, 5900, 5909, 49152, 55000, 65535}, Passthrough: true, PassthroughPorts: "500,4500,5900,5909,49152,55000,65535"}
 	require.Error(t, host.SetAccess(ctx, state, fixture.Control, grant, TailscaleAccessHost{}))
 	bad := grant
 	bad.PassthroughPorts = "1-5"
 	require.Error(t, host.SetAccess(ctx, state, fixture.Control, bad, hostAPI))
 	bad.PassthroughPorts = "53"
 	require.Error(t, host.SetAccess(ctx, state, fixture.Control, bad, hostAPI))
+	for _, port := range []uint16{500, 4500} {
+		conflict := hostAPI
+		conflict.Blocked = []uint16{port}
+		require.Error(t, host.SetAccess(ctx, state, fixture.Control, grant, conflict))
+	}
 	noRoute := hostAPI
 	noRoute.Tun = &TailscaleTun{Target: func(netip.Addr, uint16, uint16) (netip.Addr, uint64) { return netip.Addr{}, 0 }, Deliver: hostAPI.Tun.Deliver}
 	require.Error(t, host.SetAccess(ctx, state, fixture.Control, grant, noRoute))
 	require.NoError(t, host.SetAccess(ctx, state, fixture.Control, grant, hostAPI))
 	duplicate := &accessGrant{sources: host.currentSession().access.current.Load().sources, ports: map[uint16]bool{5900: true}, raw: &peerAccess{}}
 	require.False(t, duplicate.startPassthrough(host.currentSession()))
+	var ipsecFlows []*accessFlow
+	rememberFlow := func(remote net.Addr, port uint16, proto ipproto.Proto) {
+		t.Helper()
+		peer := netip.MustParseAddrPort(remote.String())
+		key := peerTuple{peerService{peer.Addr(), port, proto}, peer.Port()}
+		peerFlows.Lock()
+		var flow *accessFlow
+		if lease := peerFlows.active[key]; lease != nil {
+			flow = lease.flow
+		}
+		peerFlows.Unlock()
+		require.NotNil(t, flow)
+		ipsecFlows = append(ipsecFlows, flow)
+	}
+	changeACL.Store(true)
 	for _, ip := range a.Self.Addresses {
 		dst := netip.MustParseAddr(ip)
 		self, _ := target(dst, 0, 0)
@@ -308,7 +392,7 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 			}
 		}
 		testOrdinaryFragments(t, host.currentSession(), src, dst)
-		for _, port := range []uint16{5900, 49152, 55000, 65535} {
+		for _, port := range []uint16{500, 4500, 5900, 49152, 55000, 65535} {
 			addr := tcpip.FullAddress{NIC: 1, Addr: local, Port: port}
 			listener, e := gonet.ListenTCP(sys, addr, family)
 			require.NoError(t, e)
@@ -325,16 +409,22 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 				_ = c.SetDeadline(time.Now().Add(4 * time.Second))
 			}
 			data := make([]byte, 8)
-			_, e = conn.Write([]byte("peer"))
-			require.NoError(t, e)
-			_, e = io.ReadFull(server, data[:4])
-			require.NoError(t, e)
-			require.Equal(t, "peer", string(data[:4]))
-			_, e = server.Write([]byte("back"))
-			require.NoError(t, e)
-			_, e = io.ReadFull(conn, data[:4])
-			require.NoError(t, e)
-			require.Equal(t, "back", string(data[:4]))
+			if port == 4500 {
+				testPeerIPsecTCP(t, conn, server)
+				rememberFlow(conn.LocalAddr(), port, ipproto.TCP)
+				t.Logf("tcp%s port 4500 encapsulation frames", network[3:])
+			} else {
+				_, e = conn.Write([]byte("peer"))
+				require.NoError(t, e)
+				_, e = io.ReadFull(server, data[:4])
+				require.NoError(t, e)
+				require.Equal(t, "peer", string(data[:4]))
+				_, e = server.Write([]byte("back"))
+				require.NoError(t, e)
+				_, e = io.ReadFull(conn, data[:4])
+				require.NoError(t, e)
+				require.Equal(t, "back", string(data[:4]))
+			}
 			conn.Close()
 			server.Close()
 			listener.Close()
@@ -350,6 +440,11 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 			require.NoError(t, e)
 			_ = pc.SetDeadline(time.Now().Add(4 * time.Second))
 			_ = socket.SetDeadline(time.Now().Add(4 * time.Second))
+			if port == 500 && changeACL.Load() {
+				_, e = pc.WriteTo([]byte("stale"), net.UDPAddrFromAddrPort(dest))
+				require.NoError(t, e)
+				require.Eventually(t, func() bool { return !changeACL.Load() }, time.Second, 10*time.Millisecond)
+			}
 			_, e = pc.WriteTo([]byte("raw"), net.UDPAddrFromAddrPort(dest))
 			require.NoError(t, e)
 			n, from, e := socket.ReadFrom(data)
@@ -365,6 +460,22 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 			require.NoError(t, e)
 			require.Equal(t, "reply", string(data[:n]))
 			require.Equal(t, dest.String(), from.String())
+			if port == 500 || port == 4500 {
+				client := netip.AddrPortFrom(src, port)
+				s := host.currentSession()
+				rules := s.server.Sys().Engine.Get().GetFilter()
+				for _, proto := range []ipproto.Proto{50, 51} {
+					require.Equal(t, filter.Accept, rules.Check(src, dst, port, proto))
+					require.Nil(t, s.inbound(client, dest, proto))
+				}
+				testPeerIPsecUDP(t, pc, socket, dest)
+				rememberFlow(pc.LocalAddr(), port, ipproto.UDP)
+				if port == 4500 && dst.Is4() {
+					testPeerRoutedFragments(t, s, pc, socket, dest)
+					t.Log("udp4 exhausted LSRR ingress and SSRR return fragments")
+				}
+				t.Logf("%s port %d bidirectional encapsulation bytes", network, port)
+			}
 			if port == 65535 {
 				moveDuringCheck.Store(true)
 				revision.Add(1)
@@ -449,7 +560,15 @@ func TestTailscaleFixtureRawPorts(t *testing.T) {
 	InvalidateTailscalePassthrough()
 	require.False(t, held.Load().valid())
 	require.True(t, TailscaleTunPacket(11, 0, reply))
+	require.Len(t, ipsecFlows, 6)
+	for _, flow := range ipsecFlows {
+		require.True(t, flow.permitted())
+	}
 	require.NoError(t, host.RevokeAccess())
+	for _, flow := range ipsecFlows {
+		require.False(t, flow.permitted())
+		require.Nil(t, flow.s.inbound(flow.src, flow.dst, flow.proto))
+	}
 	require.True(t, TailscaleTunPacket(11, 0, reply))
 	padded := append(bytes.Clone(reply), 0)
 	if p.header == 20 {
@@ -508,15 +627,44 @@ func TestTailscalePassthroughPolicyChangeIsolatesOldTuple(t *testing.T) {
 	}()
 	f := &accessFlow{g: grant, version: 1}
 	pkt := peerPacket{proto: ipproto.UDP}
-	token := reservePeer(key, f, pkt, local, 0)
-	require.NotZero(t, token)
 	peerFlows.Lock()
+	token := reservePeerLocked(key, f, pkt, local, 0)
 	lease := peerFlows.active[key]
 	lease.delivered = true
 	peerFlows.Unlock()
-	require.Zero(t, reservePeer(key, &accessFlow{g: grant, version: 2}, pkt, local, 0))
+	require.NotZero(t, token)
+	peerFlows.Lock()
+	retry := reservePeerLocked(key, &accessFlow{g: grant, version: 2}, pkt, local, 0)
+	peerFlows.Unlock()
+	require.Zero(t, retry)
 	require.Nil(t, lease.flow)
 	require.True(t, lease.expires.After(time.Now().Add(time.Minute)))
+}
+
+func TestTailscalePassthroughACLWithdrawn(t *testing.T) {
+	s := new(tailscaleSession)
+	g := &accessGrant{raw: &peerAccess{}}
+	s.access.current.Store(g)
+	allow := filter.NewAllowAllForTest(func(string, ...any) {})
+	deny := filter.NewAllowNone(func(string, ...any) {}, nil)
+	for _, proto := range []ipproto.Proto{ipproto.TCP, ipproto.UDP} {
+		src := netip.MustParseAddrPort("100.92.1.2:61234")
+		dst := netip.MustParseAddrPort("100.92.1.1:5900")
+		key := peerTuple{peerService{src.Addr(), dst.Port(), proto}, src.Port()}
+		flow := &accessFlow{s: s, g: g, src: src, dst: dst, local: true, proto: proto}
+		lease := &peerLease{flow: flow, delivered: true, early: []byte{1}, expires: time.Now().Add(time.Minute)}
+		peerFlows.Lock()
+		peerFlows.active[key] = lease
+		peerFlows.Unlock()
+		defer func() { peerFlows.Lock(); delete(peerFlows.active, key); peerFlows.Unlock() }()
+		s.peerFilterChanged(allow)
+		require.Same(t, flow, lease.flow)
+		s.peerFilterChanged(deny)
+		s.peerFilterChanged(allow)
+		require.Nil(t, lease.flow)
+		require.Empty(t, lease.early)
+		require.True(t, lease.expires.After(time.Now().Add(119*time.Second)))
+	}
 }
 
 func TestTailscalePassthroughFailedPendingWrite(t *testing.T) {

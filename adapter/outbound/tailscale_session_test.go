@@ -196,6 +196,7 @@ func testPeer(dnsName string, online bool, addrs ...string) *ipnstate.PeerStatus
 func TestBuildTailnetRoutes(t *testing.T) {
 	status := &ipnstate.Status{
 		BackendState:   ipn.Running.String(),
+		Self:           testPeer("Local.tail1234.ts.net.", true, "100.64.0.1"),
 		CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSSuffix: "tail1234.ts.net"},
 		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
 			key.NewNode().Public(): testPeer("nas.tail1234.ts.net.", true, "100.64.0.2", "fd7a:115c:a1e0::2"),
@@ -208,6 +209,10 @@ func TestBuildTailnetRoutes(t *testing.T) {
 		require.True(t, routes.MatchHost(host), host)
 	}
 	require.True(t, routes.MatchHost("office"))
+	require.True(t, routes.MatchHost("local"))
+	require.False(t, tailnetRoutes(status, true, false, tailcfg.DNSConfig{}).MatchHost("local"))
+	status.Peer[key.NewNode().Public()] = testPeer("local.tail1234.ts.net.", true)
+	require.False(t, tailnetRoutes(status, true, true, tailcfg.DNSConfig{}).MatchHost("local"))
 	status.Peer[key.NewNode().Public()] = testPeer("OFFICE.tail1234.ts.net.", true)
 	require.False(t, tailnetRoutes(status, true, true, tailcfg.DNSConfig{}).MatchHost("office"))
 	require.False(t, tailnetRoutes(status, true, false, tailcfg.DNSConfig{}).MatchHost("nas"))

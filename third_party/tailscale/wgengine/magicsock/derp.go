@@ -88,6 +88,28 @@ func (c *Conn) fallbackDERPRegionForPeer(peer key.NodePublic) (regionID int) {
 	return 0
 }
 
+// PingHomeDERP measures the already established relay without dialing outside the tailnet.
+func (c *Conn) PingHomeDERP(ctx context.Context) (time.Duration, error) {
+	c.mu.Lock()
+	id := c.myDerp
+	dc := c.activeDerp[id].c
+	c.mu.Unlock()
+	if id == 0 || dc == nil {
+		return 0, fmt.Errorf("no active home DERP")
+	}
+	start := time.Now()
+	if err := dc.Ping(ctx); err != nil {
+		return 0, err
+	}
+	elapsed := time.Since(start)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != c.myDerp || c.activeDerp[id].c != dc {
+		return 0, fmt.Errorf("home DERP changed")
+	}
+	return elapsed, nil
+}
+
 // activeDerp contains fields for an active DERP connection.
 type activeDerp struct {
 	c       *derphttp.Client

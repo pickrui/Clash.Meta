@@ -108,6 +108,9 @@ func validNode(n tailcfg.NodeView) bool {
 }
 
 func hasNodeIP(n tailcfg.NodeView, ip netip.Addr) bool {
+	if !n.Valid() {
+		return false
+	}
 	for _, p := range n.Addresses().All() {
 		if p.IsSingleIP() && p.Addr().Unmap() == ip {
 			return true
@@ -205,7 +208,7 @@ func (s *tailscaleSession) prepareAccess(req TailscaleAccess, host TailscaleAcce
 		g.sources[ip] = token
 	}
 	for _, port := range req.Ports {
-		if port == 0 || port == 46152 || stunReservedPort(s, port) || g.ports[port] ||
+		if port == 0 || port == 46152 || g.ports[port] ||
 			port != 53 && (host.AllowService == nil || slices.Contains(host.Blocked, port) || host.PortReserved != nil && host.PortReserved(port)) {
 			return nil, errAccessDenied
 		}
@@ -486,7 +489,7 @@ func (f *accessFlow) permitted() bool {
 			}
 			return rules.CheckTCP(src, probe, 53) == filter.Accept
 		}
-		if !g.ports[port] || stunReservedPort(s, port) || f.proto == ipproto.UDP && isTailscaleListener(port) || port != 53 && g.host.PortReserved != nil && g.host.PortReserved(port) {
+		if !g.ports[port] || f.proto == ipproto.UDP && isTailscaleListener(port) || port != 53 && g.host.PortReserved != nil && g.host.PortReserved(port) {
 			return false
 		}
 	} else if !g.forward(self, dst) {
@@ -497,7 +500,7 @@ func (f *accessFlow) permitted() bool {
 
 func (s *tailscaleSession) inbound(src, dst netip.AddrPort, proto ipproto.Proto) *accessFlow {
 	g := s.access.current.Load()
-	if g == nil || dst.Port() == 0 {
+	if g == nil || dst.Port() == 0 || proto != ipproto.TCP && proto != ipproto.UDP {
 		return nil
 	}
 	self := s.localNode()

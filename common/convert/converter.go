@@ -10,6 +10,12 @@ import (
 	"strings"
 )
 
+func ValidAnyTLSPath(path string) bool {
+	return strings.HasPrefix(path, "/") && len(path) <= 1024 && !strings.ContainsFunc(path, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._~-", r))
+	})
+}
+
 // ConvertsV2Ray convert V2Ray subscribe proxies data to mihomo proxies config
 func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 	data := DecodeBase64(buf)
@@ -610,7 +616,22 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			if !exist {
 				password = username
 			}
-			query := link.Query()
+			query, err := url.ParseQuery(link.RawQuery)
+			if err != nil || len(query["network"]) > 1 || len(query["path"]) > 1 {
+				continue
+			}
+			switch query.Get("network") {
+			case "", "tcp":
+				if query.Has("path") || (query.Has("network") && query.Get("network") == "") {
+					continue
+				}
+			case "ws":
+				if !ValidAnyTLSPath(query.Get("path")) {
+					continue
+				}
+			default:
+				continue
+			}
 			server := link.Hostname()
 			if server == "" {
 				continue
@@ -639,6 +660,10 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
 			anytls["fingerprint"] = fingerprint
 			anytls["skip-cert-verify"] = insecureBool
 			anytls["udp"] = true
+			if query.Get("network") == "ws" {
+				anytls["network"] = "ws"
+				anytls["ws-opts"] = map[string]any{"path": query.Get("path")}
+			}
 
 			proxies = append(proxies, anytls)
 

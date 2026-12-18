@@ -75,7 +75,7 @@ func TestInterpretedBittorrentClients(t *testing.T) {
 
 func TestInterpretedBittorrentConcurrentRouting(t *testing.T) {
 	direct, remote := setupBittorrentRouting(t)
-	mode = Global
+	mode.Store(Global)
 	SetFindProcessMode(process.FindProcessOff)
 	var workers sync.WaitGroup
 	for worker := range 64 {

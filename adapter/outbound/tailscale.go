@@ -72,6 +72,7 @@ type TailscaleOption struct {
 
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
 	ExitNode               string `proxy:"exit-node,omitempty"`
+	ProbeURL               string `proxy:"test-url,omitempty"`
 	ExitNodeAllowLANAccess *bool  `proxy:"exit-node-allow-lan-access,omitempty"`
 }
 
@@ -241,6 +242,7 @@ func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 	if option.ControlURL == "" {
 		option.ControlURL = ipn.DefaultControlURL
 	}
+	sessionKey := t.sessionKey
 	systemDialer := t.dialer
 	physical := option.Interface != "" && option.DialerProxy == "" && option.DialerForAPI == nil
 	var localEndpoint func(netip.Addr) bool
@@ -271,6 +273,7 @@ func (t *Tailscale) serverFactory() func(authKey string) *tsnet.Server {
 			controlOption.RoutingMark = 0
 		}
 		control := newTailscaleControlRoute(controlOption, systemDialer)
+		control.dir, control.sessionKey = option.StateDir, sessionKey
 		return &tsnet.Server{
 			Dir:                  option.StateDir,
 			Hostname:             option.Hostname,
@@ -569,8 +572,9 @@ func (t *Tailscale) HasExitNode() bool {
 	return t.option.ExitNode != ""
 }
 
-// PingPeers measures the tailnet itself: the first disco pong from up to three
-// peers, online and direct ones first. It needs no Internet egress.
+func (t *Tailscale) DelayTestURL() string { return strings.TrimSpace(t.option.ProbeURL) }
+
+// PingPeers needs no Internet egress. Only use the home relay when no peer is eligible.
 func (t *Tailscale) PingPeers(ctx context.Context) (time.Duration, error) {
 	session, err := t.ensureStarted(ctx)
 	if err != nil {
@@ -589,19 +593,14 @@ func (t *Tailscale) PingPeers(ctx context.Context) (time.Duration, error) {
 	}
 	var candidates []*ipnstate.PeerStatus
 	for _, peer := range status.Peer {
-		if len(peer.TailscaleIPs) > 0 {
+		if peer != nil && peer.Online && !peer.Expired && !peer.ShareeNode && len(peer.TailscaleIPs) > 0 {
 			candidates = append(candidates, peer)
 		}
 	}
 	if len(candidates) == 0 {
-		return 0, errors.New("no tailscale peer")
+		return session.server.Sys().MagicSock.Get().PingHomeDERP(ctx)
 	}
-	// Control's online flag is advisory: a peer it calls offline may only have
-	// lost its control connection, so it is tried after the online ones.
 	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].Online != candidates[j].Online {
-			return candidates[i].Online
-		}
 		return candidates[i].CurAddr != "" && candidates[j].CurAddr == ""
 	})
 	if len(candidates) > 3 {

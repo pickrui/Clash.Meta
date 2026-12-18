@@ -204,6 +204,7 @@ import (
 	"github.com/metacubex/tailscale/util/set"
 	"github.com/metacubex/tailscale/util/testenv"
 	"github.com/metacubex/tailscale/wgengine"
+	"github.com/metacubex/tailscale/wgengine/filter"
 	"github.com/metacubex/tailscale/wgengine/netstack"
 )
 
@@ -307,6 +308,7 @@ type Server struct {
 	LocalEndpointAllowed func(netip.Addr) bool
 	RestrictIngress      bool
 	PeerIngress          func(*packet.Parsed) bool
+	PeerFilterChanged    func(*filter.Filter)
 	TailnetResolvers     []string
 
 	// SystemDialer optionally specifies how tsnet dials non-Tailscale
@@ -935,6 +937,7 @@ func (s *Server) start() (reterr error) {
 	if err != nil {
 		return fmt.Errorf("netstack.Create: %w", err)
 	}
+	sys.Tun.Get().PeerFilterChanged = s.PeerFilterChanged
 	sys.Tun.Get().Start()
 	sys.Set(ns)
 	if s.Tun == nil {

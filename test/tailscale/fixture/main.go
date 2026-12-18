@@ -49,9 +49,15 @@ type description struct {
 func main() {
 	requireAuth := flag.Bool("require-auth", false, "require interactive login")
 	authKey := flag.String("auth-key", "", "require this auth key")
+	ipsecACL := flag.Bool("ipsec-acl", false, "include native ESP and AH in the test control ACL")
 	subnet := flag.String("subnet", "", "approve this subnet route on the peer and echo TCP on its first host")
 	failedProbes := flag.Bool("failed-probes", false, "leave STUN unanswered and add a DERP region that fails every TLS handshake")
+	noPeer := flag.Bool("no-peer", false, "run a healthy relay without a reference node")
 	flag.Parse()
+	if *ipsecACL {
+		// testcontrol copies this rule when building each map in this fixture process.
+		tailcfg.FilterAllowAll[0].IPProto = []int{1, 6, 17, 50, 51, 58}
+	}
 	netns.SetEnabled(false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -71,7 +77,7 @@ func main() {
 	}
 	control.HTTPTestServer = httptest.NewServer(control)
 	defer control.HTTPTestServer.Close()
-	if probes != nil {
+	if probes != nil || *noPeer {
 		// A reference peer would send its own probes to the counted listener.
 		serveFixture(control, probes, description{})
 		return

@@ -37,6 +37,7 @@ type TailscaleOption struct {
 
 	AcceptRoutes           *bool  `proxy:"accept-routes,omitempty"`
 	ExitNode               string `proxy:"exit-node,omitempty"`
+	ProbeURL               string `proxy:"test-url,omitempty"`
 	ExitNodeAllowLANAccess *bool  `proxy:"exit-node-allow-lan-access,omitempty"`
 }
 
@@ -59,6 +60,9 @@ func (t *Tailscale) Logout(ctx context.Context) error {
 func (t *Tailscale) Status(ctx context.Context) (*TailscaleStatus, error) {
 	return nil, errTailscaleDisabled
 }
+
+func (t *Tailscale) DelayTestURL() string                     { return "" }
+func (t *Tailscale) OwnsControl(context.Context, string) bool { return false }
 
 func (t *Tailscale) HasExitNode() bool {
 	return false

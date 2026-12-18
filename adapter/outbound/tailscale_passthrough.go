@@ -21,6 +21,7 @@ import (
 
 	"github.com/metacubex/tailscale/net/packet"
 	"github.com/metacubex/tailscale/types/ipproto"
+	"github.com/metacubex/tailscale/wgengine/filter"
 )
 
 const quarantine = 120 * time.Second
@@ -48,6 +49,7 @@ type peerLease struct {
 }
 type peerAccess struct {
 	epoch, network                   uint64
+	filterRevision                   atomic.Uint64
 	ports                            map[uint16]bool
 	inboundFragments, replyFragments peerFragments
 	incoming                         chan peerInput
@@ -132,6 +134,7 @@ func (g *accessGrant) preparePassthrough() error {
 		return err
 	}
 	raw := &peerAccess{ports: ports, network: peerNetwork.Load(), incoming: make(chan peerInput, 64), outgoing: make(chan peerReply, 64)}
+	raw.replyFragments.prioritizeReplies = true
 	for port := range g.ports {
 		if !raw.selected(ipproto.UDP, port) {
 			continue
@@ -184,8 +187,8 @@ func (g *accessGrant) startPassthrough(s *tailscaleSession) bool {
 			case b := <-r.incoming:
 				if b.reply != nil {
 					retryPeerReply(b.reply, b.packet)
-				} else if b.stamp.acl == nil || s.fragmentCurrent(g, b.stamp) {
-					s.deliverPeer(g, b.packet)
+				} else if s.fragmentCurrent(g, b.stamp) {
+					s.deliverPeer(g, b.packet, b.stamp)
 				}
 			case reply := <-r.outgoing:
 				for _, packet := range reply.frames {
@@ -217,6 +220,27 @@ func (g *accessGrant) stop() {
 	for _, lease := range peerFlows.active {
 		if lease.flow != nil && lease.flow.g == g {
 			lease.retire(time.Now())
+		}
+	}
+}
+
+// Apply every filter transition, even if a deny and a later allow arrive between packets.
+func (s *tailscaleSession) peerFilterChanged(rules *filter.Filter) {
+	g := s.access.current.Load()
+	if g == nil || g.raw == nil {
+		return
+	}
+	peerFlows.Lock()
+	defer peerFlows.Unlock()
+	g.raw.filterRevision.Add(1)
+	now := time.Now()
+	for _, lease := range peerFlows.active {
+		f := lease.flow
+		if f == nil || f.g != g {
+			continue
+		}
+		if rules == nil || rules.ShieldsUp() || rules.Check(f.src.Addr(), f.dst.Addr(), f.dst.Port(), f.proto) != filter.Accept {
+			lease.retire(now)
 		}
 	}
 }
@@ -270,18 +294,20 @@ func (s *tailscaleSession) fragmentState(g *accessGrant, peer netip.Addr) (fragm
 	if owner != g.sources[peer] || !validNode(node) {
 		return fragmentScope{}, false
 	}
+	revision := g.raw.filterRevision.Load()
 	acl := s.server.Sys().Engine.Get().GetFilter()
 	if acl == nil || acl.ShieldsUp() {
 		return fragmentScope{}, false
 	}
 	epoch, version, ok := g.host.ForwardVersion()
-	return fragmentScope{epoch: epoch, version: version, acl: acl, owner: owner, network: g.raw.network}, ok
+	return fragmentScope{epoch: epoch, version: version, acl: acl, filterRevision: revision, owner: owner, network: g.raw.network}, ok
 }
 
 func (s *tailscaleSession) fragmentCurrent(g *accessGrant, stamp fragmentScope) bool {
 	epoch, version, ok := g.host.ForwardVersion()
 	return ok && s.access.current.Load() == g && g.ctx.Err() == nil && stamp.network == peerNetwork.Load() &&
 		stamp.network == g.raw.network && stamp.epoch == epoch && stamp.version == version &&
+		stamp.filterRevision == g.raw.filterRevision.Load() &&
 		stamp.acl == s.server.Sys().Engine.Get().GetFilter()
 }
 
@@ -337,6 +363,11 @@ func (s *tailscaleSession) receivePeerPacket(p *packet.Parsed) bool {
 		return true
 	}
 	if !fragmented {
+		var admitted bool
+		stamp, admitted = s.fragmentState(g, p.Src.Addr().Unmap())
+		if !admitted {
+			return true
+		}
 		if clean := normalizePeerIP(b); clean == nil {
 			return true
 		} else if len(clean) == len(b) {
@@ -352,7 +383,7 @@ func (s *tailscaleSession) receivePeerPacket(p *packet.Parsed) bool {
 	return true
 }
 
-func (s *tailscaleSession) deliverPeer(g *accessGrant, b []byte) {
+func (s *tailscaleSession) deliverPeer(g *accessGrant, b []byte, scope fragmentScope) {
 	p, ok := parsePeerPacket(b)
 	if !ok || !g.raw.selected(p.proto, p.dst.Port()) || p.proto == ipproto.UDP && p.src.Port() == 53 {
 		return
@@ -407,7 +438,12 @@ func (s *tailscaleSession) deliverPeer(g *accessGrant, b []byte) {
 	if p.syn() {
 		mss = p.offeredMSS(out)
 	}
-	token := reservePeer(key, f, p, local, mss)
+	peerFlows.Lock()
+	var token uint64
+	if scope.filterRevision == g.raw.filterRevision.Load() && scope.acl == s.server.Sys().Engine.Get().GetFilter() {
+		token = reservePeerLocked(key, f, p, local, mss)
+	}
+	peerFlows.Unlock()
 	if token != 0 {
 		if !g.host.Tun.Deliver(epoch, token, out) {
 			peerFlows.Lock()
@@ -419,9 +455,7 @@ func (s *tailscaleSession) deliverPeer(g *accessGrant, b []byte) {
 	}
 }
 
-func reservePeer(key peerTuple, f *accessFlow, p peerPacket, local netip.Addr, mss int) uint64 {
-	peerFlows.Lock()
-	defer peerFlows.Unlock()
+func reservePeerLocked(key peerTuple, f *accessFlow, p peerPacket, local netip.Addr, mss int) uint64 {
 	if peerFlows.owners[key.peerService] != f.g {
 		return 0
 	}

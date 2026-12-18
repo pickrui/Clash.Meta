@@ -30,7 +30,7 @@ const (
 	peerFragmentPieces = 128
 )
 
-func safePeerOptions(options []byte, continuation bool) bool {
+func parsePeerOptions(options []byte, continuation bool) (route []byte, ok bool) {
 	var record, stamp, alert bool
 	for len(options) != 0 {
 		kind := options[0]
@@ -38,34 +38,34 @@ func safePeerOptions(options []byte, continuation bool) bool {
 		case 0:
 			for _, v := range options {
 				if v != 0 {
-					return false
+					return nil, false
 				}
 			}
-			return true
+			return route, true
 		case 1:
 			options = options[1:]
 			continue
 		}
 		if len(options) < 2 {
-			return false
+			return nil, false
 		}
 		n := int(options[1])
 		if n < 2 || n > len(options) {
-			return false
+			return nil, false
 		}
 		switch kind {
 		case 7:
 			if record || continuation || n < 3 || (n-3)%4 != 0 {
-				return false
+				return nil, false
 			}
 			pos := int(options[2])
 			if pos < 4 || pos > n+1 || pos%4 != 0 {
-				return false
+				return nil, false
 			}
 			record = true
 		case 68:
 			if stamp || continuation || n < 4 {
-				return false
+				return nil, false
 			}
 			stride := 4
 			switch options[3] & 15 {
@@ -73,24 +73,30 @@ func safePeerOptions(options []byte, continuation bool) bool {
 			case 1, 3:
 				stride = 8
 			default:
-				return false
+				return nil, false
 			}
 			pos := int(options[2])
 			if (n-4)%stride != 0 || pos < 5 || pos > n+1 || (pos-5)%stride != 0 {
-				return false
+				return nil, false
 			}
 			stamp = true
+		case 131, 137:
+			// A spent LSRR/SSRR has no next hop. Its history must agree across fragments.
+			if route != nil || n < 3 || (n-3)%4 != 0 || int(options[2]) != n+1 {
+				return nil, false
+			}
+			route = options[:n]
 		case 148:
 			if alert || n != 4 {
-				return false
+				return nil, false
 			}
 			alert = true
 		default:
-			return false
+			return nil, false
 		}
 		options = options[n:]
 	}
-	return true
+	return route, true
 }
 
 func peerIPv4Checksum(b []byte) {
@@ -106,7 +112,10 @@ func normalizePeerIPv4(b []byte) []byte {
 	}
 	h := int(b[0]&15) * 4
 	if h < 20 || h > len(b) || int(binary.BigEndian.Uint16(b[2:])) != len(b) ||
-		binary.BigEndian.Uint16(b[6:])&0xbfff != 0 || packetCheck(packetSum(0, b[:h])) != 0 || !safePeerOptions(b[20:h], false) {
+		binary.BigEndian.Uint16(b[6:])&0xbfff != 0 || packetCheck(packetSum(0, b[:h])) != 0 {
+		return nil
+	}
+	if _, ok := parsePeerOptions(b[20:h], false); !ok {
 		return nil
 	}
 	out := make([]byte, 20+len(b)-h)
@@ -131,6 +140,7 @@ type peerFragment struct {
 	offset          int
 	more, valid     bool
 	header, payload []byte
+	sourceRoute     []byte
 }
 
 func decodePeerFragment(b []byte) (f peerFragment, fragmented bool) {
@@ -145,6 +155,7 @@ func decodePeerFragment(b []byte) (f peerFragment, fragmented bool) {
 		}
 		fragmented = true
 		f.proto = ipproto.Proto(b[9])
+		f.transport = f.proto
 		f.key = peerFragmentKey{netip.AddrFrom4([4]byte(b[12:])), netip.AddrFrom4([4]byte(b[16:])), uint32(binary.BigEndian.Uint16(b[4:])), f.proto}
 		f.offset = int(field&0x1fff) * 8
 		f.more = field&0x2000 != 0
@@ -153,8 +164,11 @@ func decodePeerFragment(b []byte) (f peerFragment, fragmented bool) {
 			return
 		}
 		f.header, f.payload = b[:h], b[h:]
-		if field&0xc000 != 0 || int(binary.BigEndian.Uint16(b[2:])) != len(b) || packetCheck(packetSum(0, f.header)) != 0 ||
-			!safePeerOptions(f.header[20:], f.offset != 0) {
+		if field&0xc000 != 0 || int(binary.BigEndian.Uint16(b[2:])) != len(b) || packetCheck(packetSum(0, f.header)) != 0 {
+			return
+		}
+		var ok bool
+		if f.sourceRoute, ok = parsePeerOptions(f.header[20:], f.offset != 0); !ok {
 			return
 		}
 	case 6:
@@ -189,7 +203,6 @@ func decodePeerFragment(b []byte) (f peerFragment, fragmented bool) {
 	if len(f.payload) == 0 || f.more && len(f.payload)%8 != 0 || f.offset+len(f.payload) > 65535 {
 		return
 	}
-	f.transport = f.proto
 	switch f.proto {
 	case ipproto.TCP:
 		if f.offset == 0 && (len(f.payload) < 20 || f.payload[12]>>4 < 5 || int(f.payload[12]>>4)*4 > len(f.payload)) {
@@ -211,6 +224,7 @@ type fragmentScope struct {
 	network        uint64
 	epoch, version uint64
 	acl            *filter.Filter
+	filterRevision uint64
 }
 
 type peerPiece struct {
@@ -220,6 +234,7 @@ type peerPiece struct {
 }
 type peerAssembly struct {
 	prefix           []byte
+	sourceRoute      []byte
 	scope            fragmentScope
 	deadline         time.Time
 	proto            ipproto.Proto
@@ -229,15 +244,16 @@ type peerAssembly struct {
 }
 
 type peerFragments struct {
-	mu      sync.Mutex
-	pending map[peerFragmentKey]*peerAssembly
-	refused map[peerFragmentKey]time.Time
-	bytes   int
+	mu                sync.Mutex
+	pending           map[peerFragmentKey]*peerAssembly
+	refused           map[peerFragmentKey]time.Time
+	prioritizeReplies bool
+	bytes             int
 }
 
 func (r *peerFragments) remove(k peerFragmentKey) {
 	if a := r.pending[k]; a != nil {
-		r.bytes -= a.size + max(0, len(a.prefix)-40)
+		r.bytes -= a.size + len(a.sourceRoute) + max(0, len(a.prefix)-40)
 		delete(r.pending, k)
 	}
 }
@@ -248,6 +264,29 @@ func (r *peerFragments) reset() {
 	r.bytes = 0
 	r.mu.Unlock()
 }
+
+// A continuation has no ports. Keep it provisionally, but reclaim unowned
+// pieces first when a system queue also carries ordinary fragmented traffic.
+func (r *peerFragments) makeReplyRoom(f peerFragment, fresh bool) {
+	need := len(f.payload)
+	if fresh {
+		need += len(f.sourceRoute) + max(0, len(f.header)-40)
+	}
+	for (fresh && len(r.pending) >= peerFragmentSlots) || r.bytes+need > peerFragmentBytes {
+		var oldest *peerAssembly
+		var key peerFragmentKey
+		for k, other := range r.pending {
+			if k != f.key && other.header == nil && (oldest == nil || other.deadline.Before(oldest.deadline)) {
+				oldest, key = other, k
+			}
+		}
+		if oldest == nil {
+			return
+		}
+		r.remove(key)
+	}
+}
+
 func (r *peerFragments) push(f peerFragment, scope fragmentScope, admit bool, now time.Time) ([]byte, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -288,6 +327,9 @@ func (r *peerFragments) push(f peerFragment, scope fragmentScope, admit bool, no
 	if !admit || !f.valid {
 		return refuse()
 	}
+	if r.prioritizeReplies {
+		r.makeReplyRoom(f, a == nil)
+	}
 	if a == nil {
 		if len(r.pending) >= peerFragmentSlots {
 			return nil, claimed
@@ -295,6 +337,11 @@ func (r *peerFragments) push(f peerFragment, scope fragmentScope, admit bool, no
 		a = &peerAssembly{scope: scope, deadline: now.Add(peerFragmentTTL), proto: f.proto, limit: 65535}
 		if k.src.Is4() {
 			a.limit -= 20
+			if r.bytes+len(f.sourceRoute) > peerFragmentBytes {
+				return refuse()
+			}
+			r.bytes += len(f.sourceRoute)
+			a.sourceRoute = bytes.Clone(f.sourceRoute)
 		} else {
 			a.limit -= len(f.header) - 40
 			if r.bytes+len(f.header)-40 > peerFragmentBytes {
@@ -306,8 +353,13 @@ func (r *peerFragments) push(f peerFragment, scope fragmentScope, admit bool, no
 		r.pending[k] = a
 	}
 	end := f.offset + len(f.payload)
-	if f.offset == 0 && k.src.Is4() {
-		a.limit = 65535 - len(f.header)
+	if k.src.Is4() {
+		if !bytes.Equal(a.sourceRoute, f.sourceRoute) {
+			return refuse()
+		}
+		if f.offset == 0 {
+			a.limit = 65535 - len(f.header)
+		}
 	}
 	if k.src.Is6() && (!bytes.Equal(a.prefix[:4], f.header[:4]) || !bytes.Equal(a.prefix[6:], f.header[6:])) {
 		return refuse()

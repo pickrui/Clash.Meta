@@ -163,7 +163,8 @@ type Wrapper struct {
 	eventsOther chan tun.Event
 
 	// filter atomically stores the currently active packet filter
-	filter atomic.Pointer[filter.Filter]
+	filter            atomic.Pointer[filter.Filter]
+	PeerFilterChanged func(*filter.Filter)
 	// filterFlags control the verbosity of logging packet drops/accepts.
 	filterFlags filter.RunFlags
 	// jailedFilter is the packet filter for jailed nodes.
@@ -1300,6 +1301,9 @@ func (t *Wrapper) GetFilter() *filter.Filter {
 
 func (t *Wrapper) SetFilter(filt *filter.Filter) {
 	t.filter.Store(filt)
+	if t.PeerFilterChanged != nil {
+		t.PeerFilterChanged(filt)
+	}
 }
 
 func (t *Wrapper) GetJailedFilter() *filter.Filter {

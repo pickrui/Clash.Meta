@@ -10,7 +10,9 @@ package outbound
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -76,6 +78,8 @@ func TestPeerPacketOptions(t *testing.T) {
 		b := testPeerDatagram(t, false, proto, 1281)
 		for _, opt := range [][]byte{
 			{0, 0, 0, 0}, {1, 1, 1, 1}, {1, 0, 0, 0}, {7, 7, 4, 0, 0, 0, 0, 0}, {7, 7, 8, 1, 2, 3, 4, 1},
+			{131, 3, 4, 0}, {137, 3, 4, 0}, {1, 131, 7, 8, 192, 0, 2, 1},
+			{137, 11, 12, 192, 0, 2, 1, 192, 0, 2, 2, 0},
 			{68, 8, 5, 0, 0, 0, 0, 0}, {68, 12, 13, 1, 1, 2, 3, 4, 5, 6, 7, 8}, {68, 12, 5, 3, 1, 2, 3, 4, 0, 0, 0, 0}, {148, 4, 0, 0},
 		} {
 			withOpts := testPeerOptions(b, opt...)
@@ -85,7 +89,10 @@ func TestPeerPacketOptions(t *testing.T) {
 		}
 		for _, opt := range [][]byte{
 			{0, 0, 1, 0}, {7, 4, 4, 0}, {7, 3, 5, 0}, {68, 4, 4, 0}, {68, 4, 5, 2}, {68, 8, 5, 1, 0, 0, 0, 0},
-			{131, 3, 4, 0}, {137, 3, 4, 0}, {148, 3, 0, 0}, {148, 4, 0, 0, 148, 4, 0, 0}, {99, 0, 0, 0}, {1, 1, 1, 7},
+			{131, 2, 0, 0}, {137, 4, 5, 0}, {131, 3, 8, 0}, {137, 3, 3, 0},
+			{131, 7, 4, 192, 0, 2, 1, 0}, {137, 7, 4, 192, 0, 2, 1, 0}, {131, 7, 9, 192, 0, 2, 1, 0},
+			{131, 3, 4, 131, 3, 4, 0, 0}, {137, 3, 4, 137, 3, 4, 0, 0}, {137, 3, 4, 1, 131, 3, 4, 0},
+			{148, 3, 0, 0}, {148, 4, 0, 0, 148, 4, 0, 0}, {99, 0, 0, 0}, {1, 1, 1, 7},
 		} {
 			require.Nil(t, normalizePeerIPv4(testPeerOptions(b, opt...)))
 		}
@@ -100,6 +107,99 @@ func TestPeerPacketOptions(t *testing.T) {
 		b[6] = 0x40
 		peerIPv4Checksum(b)
 		require.Nil(t, fragmentPeerIP(b, 1280))
+	}
+}
+
+func TestPeerPacketExhaustedSourceRoute(t *testing.T) {
+	now := time.Now()
+	for _, proto := range []ipproto.Proto{ipproto.UDP, ipproto.TCP} {
+		b := testPeerDatagram(t, false, proto, 1793)
+		parts := fragmentPeerIP(b, 1200)
+		require.Len(t, parts, 2)
+		for _, kinds := range [][2]byte{{131, 137}, {137, 131}} {
+			kind, otherKind := kinds[0], kinds[1]
+			route := []byte{kind, 7, 8, 192, 0, 2, 1}
+			first, _ := decodePeerFragment(testPeerOptions(parts[0], append([]byte{7, 3, 4, 1, 1}, route...)...))
+			last, _ := decodePeerFragment(testPeerOptions(parts[1], append(route, 0)...))
+			require.True(t, first.valid && last.valid)
+			var table peerFragments
+			table.push(last, fragmentScope{}, true, now)
+			table.push(last, fragmentScope{}, true, now)
+			joined, _ := table.push(first, fragmentScope{}, true, now)
+			p, ok := parsePeerPacket(joined)
+			require.True(t, ok && p.checksumValid(joined))
+			require.Equal(t, b[12:], joined[12:])
+			require.Zero(t, table.bytes)
+
+			df := bytes.Clone(b)
+			df[6] = 0x40
+			df = normalizePeerIP(testPeerOptions(df, append(route, 0)...))
+			require.NotNil(t, df)
+			require.Equal(t, byte(0x40), df[6])
+			require.Nil(t, fragmentPeerIP(df, 1280))
+
+			for _, opt := range [][]byte{
+				nil, {kind, 3, 4, 0}, {kind, 7, 8, 192, 0, 2, 2, 0},
+				{otherKind, 7, 8, 192, 0, 2, 1, 0}, {kind, 7, 4, 192, 0, 2, 1, 0},
+			} {
+				other, _ := decodePeerFragment(testPeerOptions(parts[1], opt...))
+				for _, pair := range [][]peerFragment{{first, other}, {other, first}, {last, other}} {
+					var fragments peerFragments
+					for _, f := range pair {
+						out, _ := fragments.push(f, fragmentScope{}, true, now)
+						require.Nil(t, out)
+					}
+					require.Contains(t, fragments.refused, first.key)
+					require.Empty(t, fragments.pending)
+					require.Zero(t, fragments.bytes)
+				}
+			}
+		}
+	}
+}
+
+func TestPeerPacketIPv4RouteBudget(t *testing.T) {
+	route := append([]byte{1, 131, 39, 40}, bytes.Repeat([]byte{192, 0, 2, 1}, 9)...)
+	for _, count := range []int{128, 129} {
+		b := testPeerDatagram(t, false, ipproto.UDP, count*104-8)
+		parts := fragmentPeerIP(b, 128)
+		require.Len(t, parts, count)
+		var table peerFragments
+		var joined []byte
+		for _, part := range parts {
+			f, ok := decodePeerFragment(testPeerOptions(part, route...))
+			require.True(t, ok && f.valid)
+			joined, _ = table.push(f, fragmentScope{}, true, time.Now())
+		}
+		require.Equal(t, count == 128, joined != nil)
+		require.Zero(t, table.bytes)
+	}
+}
+
+func TestPeerPacketNativeIPsec(t *testing.T) {
+	access := &peerAccess{ports: map[uint16]bool{4500: true}}
+	for _, v6 := range []bool{false, true} {
+		for _, proto := range []ipproto.Proto{50, 51} {
+			b := testPeerDatagram(t, v6, ipproto.UDP, 1793)
+			p, _ := parsePeerPacket(b)
+			binary.BigEndian.PutUint16(b[p.header+2:], 4500)
+			if v6 {
+				b[6] = byte(proto)
+			} else {
+				b[9] = byte(proto)
+				peerIPv4Checksum(b)
+			}
+			var meta packet.Parsed
+			meta.Decode(b)
+			require.Equal(t, proto, meta.IPProto)
+			require.False(t, access.selected(proto, 4500))
+			_, ok := parsePeerPacket(normalizePeerIP(b))
+			require.False(t, ok)
+			for _, part := range fragmentPeerIP(b, 1280) {
+				f, _ := decodePeerFragment(part)
+				require.False(t, f.valid)
+			}
+		}
 	}
 }
 
@@ -248,6 +348,36 @@ func testPeerUDPParts(t *testing.T, src, dst netip.AddrPort) [][]byte {
 	parts := fragmentPeerIP(p.rewrite(b, src.Addr(), false), 1280)
 	require.Len(t, parts, 2)
 	return parts
+}
+
+func testPeerRoutedFragments(t *testing.T, s *tailscaleSession, client, server net.PacketConn, service netip.AddrPort) {
+	t.Helper()
+	peer := netip.MustParseAddrPort(client.LocalAddr().String())
+	local := netip.MustParseAddrPort(server.LocalAddr().String())
+	payload := testPeerDatagram(t, false, ipproto.UDP, 1793)[28:]
+	check := func(socket net.PacketConn, src netip.AddrPort) {
+		t.Helper()
+		buf := make([]byte, len(payload)+1)
+		n, from, err := socket.ReadFrom(buf)
+		require.NoError(t, err)
+		require.Equal(t, src.String(), from.String())
+		require.Equal(t, payload, buf[:n])
+	}
+	in := testPeerUDPParts(t, peer, service)
+	for i := len(in) - 1; i >= 0; i-- {
+		var p packet.Parsed
+		p.Decode(testPeerOptions(in[i], 131, 7, 8, 192, 0, 2, 1, 0))
+		require.True(t, s.receivePeerPacket(&p))
+	}
+	check(server, peer)
+
+	epoch := s.access.current.Load().raw.epoch
+	out := testPeerUDPParts(t, local, peer)
+	for i := len(out) - 1; i >= 0; i-- {
+		claimed := TailscaleTunPacket(epoch, 0, testPeerOptions(out[i], 137, 7, 8, 192, 0, 2, 2, 0))
+		require.Equal(t, i == 0, claimed)
+	}
+	check(client, service)
 }
 
 func testPeerChangingRoute(t *testing.T, s *tailscaleSession, service netip.AddrPort, reply peerPacket, change func()) {
@@ -534,6 +664,48 @@ func TestPeerPacketVariableIPv6Headers(t *testing.T) {
 		var table peerFragments
 		joined, _ := table.push(f, fragmentScope{}, true, time.Now())
 		require.Equal(t, b, joined)
+	}
+}
+
+func TestPeerPacketDuringShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &tailscaleSession{ctx: ctx}
+	cancel()
+	for _, part := range fragmentPeerIP(testPeerDatagram(t, true, ipproto.UDP, 1800), 1280) {
+		var parsed packet.Parsed
+		parsed.Decode(part)
+		require.False(t, s.receivePeerPacket(&parsed))
+	}
+	require.Empty(t, s.ordinaryFragments.pending)
+}
+
+func TestPeerPacketReplyPriority(t *testing.T) {
+	for _, v6 := range []bool{true, false} {
+		table := peerFragments{prioritizeReplies: true}
+		now := time.Now()
+		parts := fragmentPeerIP(testPeerDatagram(t, v6, ipproto.UDP, 1800), 1280)
+		first, _ := decodePeerFragment(parts[0])
+		tail, _ := decodePeerFragment(parts[1])
+		for i := 1; i <= 3*peerFragmentSlots; i++ {
+			other, continuation := first, tail
+			other.key.id += uint32(i)
+			continuation.key = other.key
+			_, claimed := table.push(other, fragmentScope{}, false, now)
+			require.False(t, claimed)
+			_, claimed = table.push(continuation, fragmentScope{}, true, now)
+			require.False(t, claimed)
+		}
+		table.push(first, fragmentScope{}, true, now.Add(time.Second))
+		for i := 1; i <= 2*peerFragmentSlots; i++ {
+			provisional := tail
+			provisional.key.id += 1000 + uint32(i)
+			table.push(provisional, fragmentScope{}, true, now.Add(2*time.Second))
+		}
+		got, claimed := table.push(tail, fragmentScope{}, true, now.Add(3*time.Second))
+		p, ok := parsePeerPacket(got)
+		require.True(t, claimed && ok && p.checksumValid(got))
+		require.LessOrEqual(t, len(table.pending), peerFragmentSlots)
+		require.LessOrEqual(t, table.bytes, peerFragmentBytes)
 	}
 }
 

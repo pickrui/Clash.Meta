@@ -21,11 +21,11 @@ func setupBittorrentRouting(t *testing.T) (direct, remote C.Proxy) {
 	t.Helper()
 	oldProxies, oldProviders := ProxiesSnapshot(), ProvidersSnapshot()
 	oldRules, oldSubRules, oldRuleProviders := rules, subRules, ruleProviders
-	oldMode, oldProcessMode := mode, FindProcessMode()
+	oldMode, oldProcessMode := Mode(), FindProcessMode()
 	t.Cleanup(func() {
 		UpdateProxies(oldProxies, oldProviders)
 		UpdateRules(oldRules, oldSubRules, oldRuleProviders)
-		mode = oldMode
+		mode.Store(oldMode)
 		SetFindProcessMode(oldProcessMode)
 	})
 	direct = &claimTestProxy{name: "DIRECT", adapterType: C.Direct}
@@ -154,7 +154,7 @@ func TestBittorrentDirectOverridesRoutingModesAndProcessSetting(t *testing.T) {
 		for _, processMode := range []process.FindProcessMode{process.FindProcessOff, process.FindProcessStrict, process.FindProcessAlways} {
 			for _, network := range []C.NetWork{C.TCP, C.UDP} {
 				t.Run(routingMode.String()+"/"+processMode.String()+"/"+network.String(), func(t *testing.T) {
-					mode = routingMode
+					mode.Store(routingMode)
 					SetFindProcessMode(processMode)
 					for _, specialProxy := range []string{"", "Proxy", "missing"} {
 						for _, name := range []string{
@@ -188,7 +188,7 @@ func TestBittorrentDirectPreservesOtherRouting(t *testing.T) {
 	for _, routingMode := range []TunnelMode{Rule, Global, Direct} {
 		for _, name := range []string{"", "chrome", "java", "qbittorrent-helper", "transmission-remote", "com.utorrent.client.remote", "my-torrent-client"} {
 			t.Run(routingMode.String()+"/"+name, func(t *testing.T) {
-				mode = routingMode
+				mode.Store(routingMode)
 				SetFindProcessMode(process.FindProcessOff)
 				metadata := &C.Metadata{Type: C.SOCKS5, SrcIP: netip.MustParseAddr("::1"), DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 6881}
 				proxy, _, err := resolveMetadataWithProcess(metadata, func(m *C.Metadata) string {
@@ -206,7 +206,7 @@ func TestBittorrentDirectPreservesOtherRouting(t *testing.T) {
 		}
 	}
 
-	mode = Rule
+	mode.Store(Rule)
 	browserRule, _ := common.NewProcess("chrome", "DIRECT", C.ProcessName)
 	UpdateRules([]C.Rule{browserRule, common.NewMatch("Proxy")}, nil, nil)
 	for _, processMode := range []process.FindProcessMode{process.FindProcessOff, process.FindProcessStrict, process.FindProcessAlways} {
@@ -226,7 +226,7 @@ func TestBittorrentDirectPreservesOtherRouting(t *testing.T) {
 
 func TestBittorrentDirectSkipsInternalAndRemoteConnections(t *testing.T) {
 	_, remote := setupBittorrentRouting(t)
-	mode = Global
+	mode.Store(Global)
 	SetFindProcessMode(process.FindProcessOff)
 	for _, metadata := range []*C.Metadata{
 		{Type: C.INNER, SrcIP: netip.MustParseAddr("127.0.0.1"), Process: "qbittorrent", SpecialProxy: "Proxy"},
@@ -241,7 +241,7 @@ func TestBittorrentDirectSkipsInternalAndRemoteConnections(t *testing.T) {
 
 func TestBittorrentDirectPlatformScope(t *testing.T) {
 	direct, remote := setupBittorrentRouting(t)
-	mode = Global
+	mode.Store(Global)
 	SetFindProcessMode(process.FindProcessOff)
 	for _, goos := range []string{"windows", "darwin", "android", "linux", "freebsd"} {
 		t.Run(goos, func(t *testing.T) {

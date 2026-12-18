@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/metacubex/mihomo/common/convert"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/component/proxydialer"
 	C "github.com/metacubex/mihomo/constant"
@@ -136,9 +137,7 @@ func NewAnyTLS(option AnyTLSOption) (*AnyTLS, error) {
 		}
 	case "ws":
 		path := option.WSOpts.Path
-		if !strings.HasPrefix(path, "/") || len(path) > 1024 || strings.ContainsFunc(path, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._~-", r))
-		}) {
+		if !convert.ValidAnyTLSPath(path) {
 			return nil, errors.New("AnyTLS requires an absolute WebSocket path")
 		}
 		tOption.WebSocket = &vmess.WebsocketConfig{
