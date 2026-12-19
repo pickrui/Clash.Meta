@@ -242,6 +242,44 @@ func (rm *RouteManager) Outbound() *bart.Table[*PeerRoute] {
 	return rm.outbound.Load()
 }
 
+// EchoRoute pins the immutable forwarding snapshot for one routed probe.
+type EchoRoute struct {
+	Prefix   netip.Prefix
+	snapshot *bart.Table[*PeerRoute]
+}
+
+func (rm *RouteManager) EchoRoute(ip netip.Addr) (EchoRoute, key.NodePublic) {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	table := rm.Outbound()
+	dst := netip.PrefixFrom(ip, ip.BitLen())
+	prefix, via, ok := table.LookupPrefixLPM(dst)
+	if !ok || via.Jailed || via.Key.IsZero() {
+		return EchoRoute{}, key.NodePublic{}
+	}
+	// The TUN receives an authenticated source, but no peer key. Every
+	// eligible covering prefix must therefore belong to this same peer.
+	approved := false
+	for bits := ip.BitLen(); bits >= 0; bits-- {
+		p := netip.PrefixFrom(ip, bits).Masked()
+		for id, kind := range rm.byPrefix[p] {
+			if !rm.eligible(id, p, kind) {
+				continue
+			}
+			if rm.routes[id] == nil || rm.routes[id].Key != via.Key {
+				return EchoRoute{}, key.NodePublic{}
+			}
+			if p == prefix && rm.eligible(id, p, kind&kindRoute) {
+				approved = true
+			}
+		}
+	}
+	if !approved {
+		return EchoRoute{}, key.NodePublic{}
+	}
+	return EchoRoute{prefix, table}, via.Key
+}
+
 // OSRoutes returns the current set of prefixes to program into the
 // OS routing table. The returned table is immutable; callers must not
 // modify it.

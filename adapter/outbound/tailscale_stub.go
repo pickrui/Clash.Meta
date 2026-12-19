@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,6 +71,10 @@ func (t *Tailscale) HasExitNode() bool {
 
 func (t *Tailscale) PingDevice(ctx context.Context, ticket string) (*TailscalePing, error) {
 	return nil, errTailscaleDisabled
+}
+
+func (t *Tailscale) Echo(context.Context, netip.Addr, []byte, bool, func() bool) error {
+	return errTailscaleNotRunning
 }
 
 func (t *Tailscale) PingPeers(ctx context.Context) (time.Duration, error) {

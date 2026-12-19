@@ -74,7 +74,13 @@ var peerFlows = struct {
 	serial uint64
 }{owners: make(map[peerService]*accessGrant), active: make(map[peerTuple]*peerLease)}
 
-func InvalidateTailscalePassthrough() { peerNetwork.Add(1) }
+func InvalidateTailscalePassthrough() {
+	peerNetwork.Add(1)
+	tailnetListeners.Range(func(key, _ any) bool {
+		key.(*tailscaleSession).echo.fragments.reset()
+		return true
+	})
+}
 
 func passthroughPorts(s string) (map[uint16]bool, error) {
 	if len(s) > 1024 {
@@ -133,7 +139,7 @@ func (g *accessGrant) preparePassthrough() error {
 	if err != nil {
 		return err
 	}
-	raw := &peerAccess{ports: ports, network: peerNetwork.Load(), incoming: make(chan peerInput, 64), outgoing: make(chan peerReply, 64)}
+	raw := &peerAccess{ports: ports, network: g.network, incoming: make(chan peerInput, 64), outgoing: make(chan peerReply, 64)}
 	raw.replyFragments.prioritizeReplies = true
 	for port := range g.ports {
 		if !raw.selected(ipproto.UDP, port) {
@@ -226,6 +232,8 @@ func (g *accessGrant) stop() {
 
 // Apply every filter transition, even if a deny and a later allow arrive between packets.
 func (s *tailscaleSession) peerFilterChanged(rules *filter.Filter) {
+	s.echo.revision.Add(1)
+	s.echo.fragments.reset()
 	g := s.access.current.Load()
 	if g == nil || g.raw == nil {
 		return
@@ -316,6 +324,28 @@ func (s *tailscaleSession) receivePeerPacket(p *packet.Parsed) bool {
 	b := p.Buffer()
 	var stamp fragmentScope
 	frag, fragmented := decodePeerFragment(b)
+	if fragmented {
+		handleEcho := true
+		if frag.key.src.Is6() && frag.proto == 60 && (frag.more || frag.offset != 0) {
+			// Only the first fragment identifies the protocol after destination options.
+			inbound := &s.ordinaryFragments
+			if g != nil && g.raw != nil && g.sources[frag.key.src] != nil && g.raw.network == peerNetwork.Load() {
+				inbound = &g.raw.inboundFragments
+			}
+			if frag.offset == 0 {
+				if frag.transport == ipproto.ICMPv6 {
+					inbound.claimedOrDiscard(frag.key, true)
+				} else {
+					s.echo.fragments.claimedOrDiscard(frag.key, true)
+				}
+			} else {
+				handleEcho = !inbound.claimedOrDiscard(frag.key, false)
+			}
+		}
+		if handleEcho && s.echoFragment(frag) {
+			return true
+		}
+	}
 	if fragmented && (frag.proto == ipproto.UDP || frag.proto == ipproto.TCP || frag.key.src.Is6() && frag.proto == 60) {
 		// The WireGuard hook already filtered each fragment. Pass a complete packet
 		// to GRO so it verifies the transport checksum at the correct offset.
@@ -324,7 +354,7 @@ func (s *tailscaleSession) receivePeerPacket(p *packet.Parsed) bool {
 			return false
 		}
 		if !hasNodeIP(s.localNode(), frag.key.dst) {
-			return false
+			return frag.proto == 60
 		}
 		if raw {
 			var admitted bool
@@ -336,7 +366,7 @@ func (s *tailscaleSession) receivePeerPacket(p *packet.Parsed) bool {
 		} else {
 			node, owner := s.server.IngressBackend().IngressPeer(frag.key.src)
 			if owner == nil || !validNode(node) {
-				return false
+				return frag.proto == 60
 			}
 			scope := fragmentScope{owner: owner, acl: s.server.Sys().Engine.Get().GetFilter(), network: peerNetwork.Load()}
 			b, _ = s.ordinaryFragments.push(frag, scope, scope.acl != nil, time.Now())
@@ -348,6 +378,9 @@ func (s *tailscaleSession) receivePeerPacket(p *packet.Parsed) bool {
 		if !raw {
 			return false
 		}
+	}
+	if p.IPProto == ipproto.ICMPv4 || p.IPProto == ipproto.ICMPv6 {
+		return s.receiveEcho(b)
 	}
 	if g == nil || g.raw == nil || !g.ports[p.Dst.Port()] || !g.raw.selected(p.IPProto, p.Dst.Port()) {
 		if !fragmented && len(b) >= 40 && b[0]>>4 == 6 && (p.IPProto == ipproto.TCP || p.IPProto == ipproto.UDP) && b[6] != byte(p.IPProto) {

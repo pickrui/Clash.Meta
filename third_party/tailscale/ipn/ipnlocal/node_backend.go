@@ -121,6 +121,9 @@ type nodeBackend struct {
 	restrictSources bool
 	ingress         map[netip.Addr]*IngressOwner
 	firstOwner      map[netip.Addr]key.NodePublic
+	echoSources     map[netip.Prefix]key.NodePublic
+	echoSourcesFull bool
+	echoWatches     map[*EchoWatch]struct{}
 
 	// nodeByKey is an index of node public key to node ID for fast lookups.
 	// It is mutated in place (with mu held) and must not escape the [nodeBackend].
@@ -305,6 +308,7 @@ func (nb *nodeBackend) PeerAllowedIPs(k key.NodePublic) ([]netip.Prefix, bool) {
 	var ips netipx.IPSetBuilder
 	for _, r := range routes {
 		ips.AddPrefix(r)
+		nb.recordEchoSourceLocked(r, k)
 	}
 	ips.RemovePrefix(tsaddr.CGNATRange())
 	ips.RemovePrefix(tsaddr.TailscaleULARange())
@@ -720,8 +724,6 @@ func (nb *nodeBackend) SetNetMap(nm *netmap.NetworkMap) (discoChanged []key.Node
 	nb.updateNodeByKeyLocked()
 	nb.updateNodeByStableIDLocked()
 	nb.updateNodeByNameLocked()
-	discoChanged, routeChanged = nb.updatePeersLocked()
-	nb.signalKeyWaitersForTestLocked()
 	if nm != nil {
 		nb.userProfiles = maps.Clone(nm.UserProfiles)
 		nb.packetFilterRules = nm.PacketFilterRules
@@ -733,6 +735,8 @@ func (nb *nodeBackend) SetNetMap(nm *netmap.NetworkMap) (discoChanged []key.Node
 		nb.packetFilter = nil
 		nb.derpMapViewPub.Publish(tailcfg.DERPMapView{})
 	}
+	discoChanged, routeChanged = nb.updatePeersLocked()
+	nb.signalKeyWaitersForTestLocked()
 	return discoChanged, routeChanged
 }
 
@@ -1060,6 +1064,7 @@ func (nb *nodeBackend) updateRouteManagerPrefs(p routePrefs) routemanager.PeersW
 	})
 	rt.SetTailnetConfig(routemanager.TailnetConfig{OneCGNAT: p.OneCGNAT})
 	res := rt.Commit()
+	nb.checkEchoWatchesLocked()
 	return res.AllowedIPs
 }
 
@@ -1083,6 +1088,7 @@ func (nb *nodeBackend) updateRouteManagerExtras(fn func(peers iter.Seq2[tailcfg.
 	rt := nb.routeMgr.Begin()
 	rt.SetExtraAllowedIPs(extras)
 	res := rt.Commit()
+	nb.checkEchoWatchesLocked()
 	return res.AllowedIPs
 }
 
@@ -1166,6 +1172,8 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 		res.ChangedAllowedIPs = rt.Commit().AllowedIPs
 		if membership {
 			res.ChangedAllowedIPs = nb.updateIngressLocked(res.ChangedAllowedIPs)
+		} else {
+			nb.checkEchoWatchesLocked()
 		}
 	}()
 
@@ -1786,6 +1794,7 @@ func (nb *nodeBackend) updateIngressLocked(changed routemanager.PeersWithRouteCh
 		}
 	}
 	nb.ingress = next
+	nb.checkEchoWatchesLocked()
 	return changed
 }
 
@@ -1796,10 +1805,141 @@ func (nb *nodeBackend) recordSourceLocked(ip netip.Addr, k key.NodePublic) {
 	mak.Set(&nb.firstOwner, ip, k)
 }
 
+// WireGuard may still hold an old source grant while its peer is being updated.
+func (nb *nodeBackend) recordEchoSourceLocked(r netip.Prefix, k key.NodePublic) {
+	if nb.echoSourcesFull || r.IsSingleIP() && tsaddr.IsTailscaleIP(r.Addr()) {
+		return
+	}
+	if prev, seen := nb.echoSources[r]; seen {
+		if prev != k {
+			nb.echoSources[r] = key.NodePublic{}
+		}
+		return
+	}
+	if len(nb.echoSources) >= 8192 {
+		nb.echoSourcesFull = true
+		nb.echoSources = nil
+		return
+	}
+	mak.Set(&nb.echoSources, r, k)
+}
+
+func (nb *nodeBackend) echoSourceLocked(dst netip.Addr, k key.NodePublic) bool {
+	if nb.echoSourcesFull || k.IsZero() {
+		return false
+	}
+	for bits := dst.BitLen(); bits >= 0; bits-- {
+		if prev, ok := nb.echoSources[netip.PrefixFrom(dst, bits).Masked()]; ok && prev != k {
+			return false
+		}
+	}
+	return true
+}
+
+type EchoGateway struct {
+	Prefix  netip.Prefix
+	Address netip.Addr
+}
+
+// EchoWatch is retired on the first loss of an active route, even if it is
+// restored between the last packet and its reply. Only active probes are watched.
+type EchoWatch struct {
+	nb      *nodeBackend
+	dst     netip.Addr
+	auto    bool
+	owner   *IngressOwner
+	path    EchoGateway
+	retired atomic.Bool
+}
+
+func (w *EchoWatch) Current() bool { return !w.retired.Load() }
+
+func (w *EchoWatch) Close() {
+	w.nb.mu.Lock()
+	defer w.nb.mu.Unlock()
+	w.retired.Store(true)
+	delete(w.nb.echoWatches, w)
+}
+
+func (w *EchoWatch) matchesLocked() bool {
+	_, owner, path := w.nb.echoGatewayLocked(w.dst, w.auto)
+	return owner != nil && w.owner == owner && w.path == path
+}
+
+func (nb *nodeBackend) checkEchoWatchesLocked() {
+	for w := range nb.echoWatches {
+		if !w.matchesLocked() {
+			w.retired.Store(true)
+			delete(nb.echoWatches, w)
+		}
+	}
+}
+
+func (b *LocalBackend) WatchEcho(dst netip.Addr, auto bool, owner *IngressOwner, path EchoGateway) *EchoWatch {
+	nb := b.currentNode()
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	w := &EchoWatch{nb: nb, dst: dst, auto: auto, owner: owner, path: path}
+	if len(nb.echoWatches) >= 64 || !w.matchesLocked() {
+		return nil
+	}
+	mak.Set(&nb.echoWatches, w, struct{}{})
+	return w
+}
+
+func (b *LocalBackend) EchoGateway(dst netip.Addr, auto bool) (tailcfg.NodeView, *IngressOwner, EchoGateway) {
+	nb := b.currentNode()
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	return nb.echoGatewayLocked(dst, auto)
+}
+
+func (nb *nodeBackend) echoGatewayLocked(dst netip.Addr, auto bool) (tailcfg.NodeView, *IngressOwner, EchoGateway) {
+	var empty tailcfg.NodeView
+	if !nb.restrictSources || !dst.IsGlobalUnicast() || dst.Is4In6() || tsaddr.IsTailscaleIP(dst) {
+		return empty, nil, EchoGateway{}
+	}
+	route, k := nb.routeMgr.EchoRoute(dst)
+	if !nb.echoSourceLocked(dst, k) {
+		return empty, nil, EchoGateway{}
+	}
+	p := nb.peers[nb.nodeByKey[k]]
+	if !p.Valid() || p.Key() != k || !p.Online().Get() || !views.SliceContains(p.AllowedIPs(), route.Prefix) {
+		return empty, nil, EchoGateway{}
+	}
+	if route.Prefix.Bits() != 0 {
+		if !views.SliceContains(p.PrimaryRoutes(), route.Prefix) {
+			return empty, nil, EchoGateway{}
+		}
+	} else if auto {
+		for _, other := range nb.peers {
+			if other.Valid() && other.Key() != k && !other.Expired() && other.Online().Get() &&
+				other.StableID() != "" && other.Addresses().Len() > 0 && tsaddr.ContainsExitRoute(other.AllowedIPs()) {
+				return empty, nil, EchoGateway{}
+			}
+		}
+	}
+	for i := 0; i < p.Addresses().Len(); i++ {
+		a := p.Addresses().At(i)
+		ip := a.Addr()
+		if !a.IsSingleIP() || !tsaddr.IsTailscaleIP(ip) || ip.Is4() != dst.Is4() {
+			continue
+		}
+		if node, owner := nb.ingressPeerLocked(ip); owner != nil && owner.key == k {
+			return node, owner, EchoGateway{route.Prefix, ip}
+		}
+	}
+	return empty, nil, EchoGateway{}
+}
+
 func (b *LocalBackend) IngressPeer(ip netip.Addr) (tailcfg.NodeView, *IngressOwner) {
 	nb := b.currentNode()
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
+	return nb.ingressPeerLocked(ip)
+}
+
+func (nb *nodeBackend) ingressPeerLocked(ip netip.Addr) (tailcfg.NodeView, *IngressOwner) {
 	owner := nb.ingress[ip]
 	// An old WireGuard peer may still be materializing while keys change.
 	if owner != nil && !owner.key.IsZero() && nb.firstOwner[ip] == owner.key {

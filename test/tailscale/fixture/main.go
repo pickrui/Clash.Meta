@@ -50,6 +50,7 @@ func main() {
 	requireAuth := flag.Bool("require-auth", false, "require interactive login")
 	authKey := flag.String("auth-key", "", "require this auth key")
 	ipsecACL := flag.Bool("ipsec-acl", false, "include native ESP and AH in the test control ACL")
+	allOnline := flag.Bool("all-online", false, "publish online status for exit selection tests")
 	subnet := flag.String("subnet", "", "approve this subnet route on the peer and echo TCP on its first host")
 	failedProbes := flag.Bool("failed-probes", false, "leave STUN unanswered and add a DERP region that fails every TLS handshake")
 	noPeer := flag.Bool("no-peer", false, "run a healthy relay without a reference node")
@@ -68,6 +69,7 @@ func main() {
 		probes = addFailingDERP(ctx, derpMap)
 	}
 	control := &testcontrol.Server{
+		AllOnline:      *allOnline,
 		DERPMap:        derpMap,
 		DNSConfig:      &tailcfg.DNSConfig{Proxied: true},
 		MagicDNSDomain: magicDNSSuffix,

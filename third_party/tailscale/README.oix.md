@@ -25,6 +25,14 @@ go test -race -count=1 -run '^TestDialRegionTLSClosesConnOnFailure$' github.com/
 `TestTailscaleFixtureNetcheckClosesFailedProbes` in `adapter/outbound` covers the path end to end.
 Retire this local replacement when a compatible upstream release includes the fix.
 
+## ICMP echo
+
+The TUN handler pins the actual route and the authenticated peer. A routed destination may use an approved subnet or a selected exit when the source address belongs unambiguously to that gateway. An overlapping grant to another peer, including an old WireGuard assignment, fails closed. Path discovery uses the gateway’s own address. Echo completion requires the original destination, a fresh wire identifier and sequence, and the full returned payload. An unrelated measurement can leave a selected path valid. Changing the selected member and switching back invalidates the old request.
+
+Incoming requests require the separate, local **Respond to ping** grant, a permitted peer address, an ICMP / ICMPv6 rule for all ports and an allowed local destination. The receiver never delegates a probe to its host operating system.
+
+An IPv6 fragment followed by Destination Options can carry echo or service traffic. The first fragment resolves which reassembly queue owns the tail pieces. A change of authorization or filter clears pending echo pieces. Both directions enforce a five-second request deadline, at most 64 outstanding echoes and independent per-second limits of 32 requests and 128 KiB per network. Requests can retry once within the original deadline and rate limits. Fragments are paced per network and use a fresh IP identifier for each attempt.
+
 ## TUN service passthrough
 
 The restricted tsnet integration can consume individually authorized local service packets after WireGuard and input filtering, before the netstack handler. `SendPeerReply` uses the filtered outbound queue and rechecks a queued reply at dequeue. The ordinary loopback handlers still serve authorized ports outside the selection.

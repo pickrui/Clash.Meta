@@ -15,6 +15,31 @@ import (
 	"github.com/metacubex/tailscale/util/set"
 )
 
+func TestRoutedEchoNeedsUnambiguousReturn(t *testing.T) {
+	rm := New(t.Logf)
+	router, second := peer1(), peer2()
+	dst := addr("10.77.0.22")
+	router.Routes = []netip.Prefix{pfx("10.77.0.0/24"), pfx("0.0.0.0/0")}
+	commit(rm, func(m *Mutation) { m.upsertPeer(router); m.SetPrefs(Prefs{RouteAll: true, ExitNodeID: router.ID}) })
+	before, k := rm.EchoRoute(dst)
+	if k != k1 || before.Prefix != router.Routes[0] {
+		t.Fatal("approved subnet must take priority")
+	}
+	second.Routes = []netip.Prefix{pfx("10.77.0.0/16")}
+	commit(rm, func(m *Mutation) { m.upsertPeer(second) })
+	if _, k := rm.EchoRoute(dst); !k.IsZero() {
+		t.Fatal("overlapping allowed source")
+	}
+	commit(rm, func(m *Mutation) { m.RemovePeer(second.ID) })
+	if after, k := rm.EchoRoute(dst); k != k1 || before == after {
+		t.Fatal("snapshot survived a route change")
+	}
+	commit(rm, func(m *Mutation) { m.SetPrefs(Prefs{}) })
+	if _, k := rm.EchoRoute(dst); !k.IsZero() {
+		t.Fatal("revoked route accepted")
+	}
+}
+
 func ptrTo[T any](v T) *T { return &v }
 
 var (

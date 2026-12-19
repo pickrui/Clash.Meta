@@ -108,8 +108,13 @@ func useTailscaleHome(t *testing.T) {
 }
 
 func newFixtureTailscale(t *testing.T, fixture tailscaleFixture, name, stateDir string) *Tailscale {
+	return newFixtureTailscaleMode(t, fixture, name, stateDir, false)
+}
+
+func newFixtureTailscaleMode(t *testing.T, fixture tailscaleFixture, name, stateDir string, relay bool) *Tailscale {
 	t.Helper()
 	tailscale, err := NewTailscale(TailscaleOption{
+		DERPOnly:          relay,
 		Name:              name,
 		ControlURL:        fixture.Control,
 		StateDir:          stateDir,

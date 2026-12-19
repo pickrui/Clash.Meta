@@ -42,7 +42,7 @@ func TestTailscaleAccessIdentity(t *testing.T) {
 	require.False(t, g.owns(n.View()))
 	s := &tailscaleSession{}
 	s.access.pending = true
-	require.Empty(t, s.accessTicket(1, n.View()))
+	require.Empty(t, s.accessTicket(1, peerNetwork.Load(), n.View()))
 }
 
 func TestTailscaleAccessApproval(t *testing.T) {
@@ -94,8 +94,12 @@ func TestTailscaleFixtureRestricted(t *testing.T) {
 	}
 	ready := func(st *TailscaleStatus) bool { return runningWithPeer(st) && len(st.Peers) >= 2 }
 	a, b := waitTailscaleStatus(t, ctx, host, ready), waitTailscaleStatus(t, ctx, guest, ready)
-	NotifyTailscaleNetworkChange()
 	require.NotEmpty(t, a.AccessTicket)
+	oldTicket := a.AccessTicket
+	NotifyTailscaleNetworkChange()
+	a, b = waitTailscaleStatus(t, ctx, host, ready), waitTailscaleStatus(t, ctx, guest, ready)
+	require.NotEmpty(t, a.AccessTicket)
+	require.NotEqual(t, oldTicket, a.AccessTicket)
 	require.Nil(t, a.Access)
 	client := host.currentSession()
 	var tcp net.Listener
@@ -172,6 +176,9 @@ func TestTailscaleFixtureRestricted(t *testing.T) {
 		return !denyLocal.Load() && source.Addr() != dest.Addr() && dest.Port() == port
 	}}
 	req := TailscaleAccess{Ticket: a.AccessTicket, Sources: b.Self.Addresses, Ports: []uint16{port, 53}}
+	staleRequest := req
+	staleRequest.Ticket = oldTicket
+	require.ErrorIs(t, host.SetAccess(ctx, state, fixture.Control, staleRequest, policyHost), errAccessDenied)
 	require.Error(t, host.SetAccess(ctx, state, fixture.Control+"-wrong", req, policyHost))
 	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{AllowService: policyHost.AllowService, Blocked: []uint16{port}}))
 	require.Error(t, host.SetAccess(ctx, state, fixture.Control, req, TailscaleAccessHost{AllowService: policyHost.AllowService, PortReserved: func(v uint16) bool { return v == port }}))

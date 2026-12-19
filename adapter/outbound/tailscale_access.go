@@ -47,6 +47,7 @@ type sessionAccess struct {
 }
 
 type accessGrant struct {
+	network uint64
 	raw     *peerAccess
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -145,14 +146,14 @@ func (g *accessGrant) validFor(s *tailscaleSession) bool {
 	return true
 }
 
-func (s *tailscaleSession) accessTicket(owner uint64, self tailcfg.NodeView) string {
+func (s *tailscaleSession) accessTicket(owner, network uint64, self tailcfg.NodeView) string {
 	if s.access.pending || !self.Valid() || s.option.AuthKey != "" {
 		return ""
 	}
 	if s.access.nonce == "" {
 		s.access.nonce = rand.Text()
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s/%d/%s/%s", s.access.nonce, owner, self.StableID(), self.Key()))))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s/%d/%d/%s/%s", s.access.nonce, owner, network, self.StableID(), self.Key()))))
 }
 
 func (s *tailscaleSession) accessStatus(owner uint64, st *TailscaleStatus) {
@@ -168,9 +169,17 @@ func (s *tailscaleSession) accessStatus(owner uint64, st *TailscaleStatus) {
 	s.access.mu.Lock()
 	defer s.access.mu.Unlock()
 	self := s.localNode()
-	st.AccessTicket = s.accessTicket(owner, self)
+	st.AccessTicket = s.accessTicket(owner, peerNetwork.Load(), self)
 	if g := s.access.current.Load(); g != nil && g.owner == owner && g.owns(self) {
 		st.Access = &g.request
+		if g.request.Echo && g.network != peerNetwork.Load() {
+			grant := g.request
+			grant.Echo = false
+			st.Access = &grant
+			if len(grant.Ports) == 0 && len(grant.Routes) == 0 && !grant.Exit {
+				st.Access = nil
+			}
+		}
 		if r := g.raw; r != nil {
 			_, epoch := g.host.Tun.Target(netip.Addr{}, 0, 0)
 			st.PassthroughExpired = epoch != r.epoch || r.network != peerNetwork.Load()
@@ -187,13 +196,15 @@ func (s *tailscaleSession) accessStatus(owner uint64, st *TailscaleStatus) {
 }
 
 func (s *tailscaleSession) prepareAccess(req TailscaleAccess, host TailscaleAccessHost, owner uint64) (*accessGrant, error) {
+	network := peerNetwork.Load()
 	self := s.localNode()
-	if req.Ticket == "" || req.Ticket != s.accessTicket(owner, self) || len(req.Sources) < 1 || len(req.Sources) > 64 ||
-		len(req.Ports) > 64 || len(req.Routes) > 64 || !req.Exit && len(req.Ports)+len(req.Routes) == 0 || req.Exit && s.option.ExitNode != "" {
+	if req.Ticket == "" || req.Ticket != s.accessTicket(owner, network, self) || len(req.Sources) < 1 || len(req.Sources) > 64 ||
+		len(req.Ports) > 64 || len(req.Routes) > 64 || !req.Exit && !req.Echo && len(req.Ports)+len(req.Routes) == 0 ||
+		req.Echo && (host.ForwardVersion == nil || host.AllowService == nil) || req.Exit && s.option.ExitNode != "" {
 		return nil, errAccessDenied
 	}
 	req.Ticket = ""
-	g := &accessGrant{owner: owner, self: accessIdentity{self.StableID(), self.Key()}, request: req, host: host,
+	g := &accessGrant{owner: owner, self: accessIdentity{self.StableID(), self.Key()}, request: req, host: host, network: network,
 		sources: make(map[netip.Addr]*ipnlocal.IngressOwner), ports: make(map[uint16]bool)}
 	for _, v := range req.Sources {
 		ip, err := netip.ParseAddr(v)
@@ -289,6 +300,7 @@ func (s *tailscaleSession) revoke(owner uint64) error {
 	}
 	s.access.nonce = ""
 	old := s.access.current.Swap(nil)
+	s.echo.fragments.reset()
 	if old == nil && !s.access.pending {
 		return nil
 	}
@@ -383,8 +395,9 @@ func (t *Tailscale) SetAccess(ctx context.Context, stateDir, controlURL string, 
 	if old := s.access.current.Swap(nil); old != nil {
 		old.stop()
 	}
+	s.echo.fragments.reset()
 	err = s.advertise(ctx, grant)
-	if err == nil && !grant.validFor(s) {
+	if err == nil && (grant.network != peerNetwork.Load() || !grant.validFor(s)) {
 		err = errAccessDenied
 	}
 	if err != nil || ctx.Err() != nil || s.ctx.Err() != nil {

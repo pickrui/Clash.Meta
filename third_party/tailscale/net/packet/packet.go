@@ -535,13 +535,13 @@ func (q *Parsed) IsEchoResponse() bool {
 func (q *Parsed) EchoIDSeq() uint32 {
 	switch q.IPProto {
 	case ipproto.ICMPv4:
-		offset := ip4HeaderLength + icmp4HeaderLength
+		offset := q.subofs + icmp4HeaderLength
 		if len(q.b) < offset+4 {
 			return 0
 		}
 		return binary.LittleEndian.Uint32(q.b[offset:])
 	case ipproto.ICMPv6:
-		offset := ip6HeaderLength + icmp6HeaderLength
+		offset := q.subofs + icmp6HeaderLength
 		if len(q.b) < offset+4 {
 			return 0
 		}
@@ -644,7 +644,7 @@ func ParseIPv6Chain(b []byte) (c IPv6Chain, ok bool) {
 	var routing, final bool
 	for n := 0; n <= 5; n++ {
 		switch next {
-		case 6, 17:
+		case 6, 17, 58:
 			if len(b)-pos < 8 {
 				return
 			}
@@ -656,7 +656,7 @@ func ParseIPv6Chain(b []byte) (c IPv6Chain, ok bool) {
 				if size < 20 || size > len(b)-pos {
 					return
 				}
-			} else if binary.BigEndian.Uint16(b[pos+4:]) < 8 {
+			} else if next == 17 && binary.BigEndian.Uint16(b[pos+4:]) < 8 {
 				return
 			}
 			c.Transport, c.Protocol = pos, ipproto.Proto(next)
@@ -668,7 +668,7 @@ func ParseIPv6Chain(b []byte) (c IPv6Chain, ok bool) {
 			c.Fragment = pos
 			field := binary.BigEndian.Uint16(b[pos+2:])
 			next = b[pos]
-			if b[pos+1] != 0 || field&6 != 0 || (next != 6 && next != 17 && next != 60) ||
+			if b[pos+1] != 0 || field&6 != 0 || (next != 6 && next != 17 && next != 58 && next != 60) ||
 				field&1 != 0 && (len(b)-pos-8)%8 != 0 || int(field&0xfff8)+len(b)-48 > 65535 {
 				return
 			}

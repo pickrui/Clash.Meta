@@ -247,9 +247,10 @@ type tailscaleSession struct {
 	backendInitErr  error
 
 	access            sessionAccess
+	echo              echoState
 	ordinaryFragments peerFragments
 	exitMu            sync.Mutex
-	activeExit        tailcfg.StableNodeID
+	activeExit        atomic.Pointer[tailcfg.StableNodeID]
 	firstDial         sync.Once
 	peers             atomic.Pointer[peerIndex]
 	routes            atomic.Pointer[tailnet.Routes]
@@ -532,10 +533,10 @@ func (s *tailscaleSession) applyExitNodePrefs(ctx context.Context) error {
 }
 
 func (s *tailscaleSession) recordExit(id tailcfg.StableNodeID) {
-	if s.activeExit == id {
+	if previous := s.activeExit.Load(); previous == nil && id == "" || previous != nil && *previous == id {
 		return
 	}
-	s.activeExit = id
+	s.activeExit.Store(&id)
 	if TailscaleExitChanged != nil {
 		TailscaleExitChanged()
 	}

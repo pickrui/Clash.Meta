@@ -372,6 +372,23 @@ var dummyPacket = []byte{
 	0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 }
 
+// AllowsPeerEcho requires an explicit protocol match even when RunIn accepts any service.
+func (f *Filter) AllowsPeerEcho(src, dst netip.Addr) bool {
+	if f == nil || f.ShieldsUp() {
+		return false
+	}
+	p := &packet.Parsed{Src: netip.AddrPortFrom(src, 0), Dst: netip.AddrPortFrom(dst, 0)}
+	if src.Is4() && dst.Is4() && f.local4(dst) {
+		p.IPProto = ipproto.ICMPv4
+		return f.matches4.matchProtoAndIPsOnlyIfAllPorts(p)
+	}
+	if src.Is6() && dst.Is6() && !src.Is4In6() && !dst.Is4In6() && f.local6(dst) {
+		p.IPProto = ipproto.ICMPv6
+		return f.matches6.matchProtoAndIPsOnlyIfAllPorts(p)
+	}
+	return false
+}
+
 // Check determines whether traffic from srcIP to dstIP:dstPort is allowed
 // using protocol proto.
 func (f *Filter) Check(srcIP, dstIP netip.Addr, dstPort uint16, proto ipproto.Proto) Response {

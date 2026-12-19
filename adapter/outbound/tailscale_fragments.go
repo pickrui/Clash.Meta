@@ -133,6 +133,7 @@ type peerFragmentKey struct {
 }
 
 type peerFragment struct {
+	echo, echoReply bool
 	transport       ipproto.Proto
 	skip            int
 	key             peerFragmentKey
@@ -208,7 +209,7 @@ func decodePeerFragment(b []byte) (f peerFragment, fragmented bool) {
 		if f.offset == 0 && (len(f.payload) < 20 || f.payload[12]>>4 < 5 || int(f.payload[12]>>4)*4 > len(f.payload)) {
 			return
 		}
-	case ipproto.UDP:
+	case ipproto.UDP, ipproto.ICMPv4:
 		if f.offset == 0 && len(f.payload) < 8 {
 			return
 		}
@@ -220,7 +221,9 @@ func decodePeerFragment(b []byte) (f peerFragment, fragmented bool) {
 }
 
 type fragmentScope struct {
+	grant          *accessGrant
 	owner          *ipnlocal.IngressOwner
+	gateway        ipnlocal.EchoGateway
 	network        uint64
 	epoch, version uint64
 	acl            *filter.Filter
@@ -233,14 +236,15 @@ type peerPiece struct {
 	more   bool
 }
 type peerAssembly struct {
-	prefix           []byte
-	sourceRoute      []byte
-	scope            fragmentScope
-	deadline         time.Time
-	proto            ipproto.Proto
-	header           []byte
-	pieces           []peerPiece
-	size, end, limit int
+	echoReply, mixedVersion bool
+	prefix                  []byte
+	sourceRoute             []byte
+	scope                   fragmentScope
+	deadline                time.Time
+	proto                   ipproto.Proto
+	header                  []byte
+	pieces                  []peerPiece
+	size, end, limit        int
 }
 
 type peerFragments struct {
@@ -265,8 +269,25 @@ func (r *peerFragments) reset() {
 	r.mu.Unlock()
 }
 
-// A continuation has no ports. Keep it provisionally, but reclaim unowned
-// pieces first when a system queue also carries ordinary fragmented traffic.
+func (r *peerFragments) claimedOrDiscard(k peerFragmentKey, discard bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if a := r.pending[k]; a != nil {
+		if !time.Now().Before(a.deadline) {
+			r.remove(k)
+			return false
+		}
+		if a.header != nil {
+			return true
+		}
+		if discard {
+			r.remove(k)
+		}
+	}
+	return false
+}
+
+// Reclaim unowned pieces before dropping a first fragment or a known flow.
 func (r *peerFragments) makeReplyRoom(f peerFragment, fresh bool) {
 	need := len(f.payload)
 	if fresh {
@@ -327,14 +348,35 @@ func (r *peerFragments) push(f peerFragment, scope fragmentScope, admit bool, no
 	if !admit || !f.valid {
 		return refuse()
 	}
-	if r.prioritizeReplies {
+	if f.echo && f.offset == 0 && f.more && len(r.pending) >= peerFragmentSlots {
+		for key, prior := range r.pending {
+			if key == k || key.src != k.src || key.dst != k.dst || prior.scope != scope || prior.proto != f.proto || prior.header == nil {
+				continue
+			}
+			for _, piece := range prior.pieces {
+				if piece.offset == 0 && piece.more && bytes.Equal(piece.data, f.payload) {
+					// A repeated probe may replace its own incomplete datagram. Never mix IDs.
+					r.remove(key)
+					if len(r.refused) < peerFragmentSlots {
+						r.refused[key] = prior.deadline
+					}
+					break
+				}
+			}
+		}
+	}
+	if r.prioritizeReplies || f.offset == 0 || a != nil && a.header != nil {
 		r.makeReplyRoom(f, a == nil)
 	}
 	if a == nil {
 		if len(r.pending) >= peerFragmentSlots {
 			return nil, claimed
 		}
-		a = &peerAssembly{scope: scope, deadline: now.Add(peerFragmentTTL), proto: f.proto, limit: 65535}
+		ttl := peerFragmentTTL
+		if f.echo {
+			ttl = echoLifetime
+		}
+		a = &peerAssembly{scope: scope, deadline: now.Add(ttl), proto: f.proto, limit: 65535}
 		if k.src.Is4() {
 			a.limit -= 20
 			if r.bytes+len(f.sourceRoute) > peerFragmentBytes {
@@ -363,6 +405,20 @@ func (r *peerFragments) push(f peerFragment, scope fragmentScope, admit bool, no
 	}
 	if k.src.Is6() && (!bytes.Equal(a.prefix[:4], f.header[:4]) || !bytes.Equal(a.prefix[6:], f.header[6:])) {
 		return refuse()
+	}
+	// Out-of-order continuations do not yet distinguish a request from a reply.
+	// Only a validated reply may span unrelated group measurements.
+	if f.echo {
+		if f.offset == 0 {
+			a.echoReply = f.echoReply
+		}
+		if a.scope.version != scope.version {
+			a.mixedVersion = true
+		}
+		if a.mixedVersion && (f.offset == 0 || a.header != nil) && !a.echoReply {
+			return refuse()
+		}
+		scope.version = a.scope.version
 	}
 	if a.scope != scope || f.proto != a.proto || end > a.limit || a.end > a.limit ||
 		a.end != 0 && (f.more && end >= a.end || !f.more && end != a.end) {

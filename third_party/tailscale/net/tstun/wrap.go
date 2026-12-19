@@ -4,6 +4,7 @@
 package tstun
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"github.com/metacubex/tailscale/util/go120/slices"
@@ -540,6 +541,34 @@ func (t *Wrapper) injectOutbound(r tunInjectedRead) {
 func (t *Wrapper) SendPeerReply(packet []byte, permitted func() bool) {
 	if len(packet) > 0 && len(packet) <= MaxPacketSize && permitted != nil {
 		t.sendVectorOutbound(tunVectorReadResult{data: [][]byte{packet}, permitted: permitted})
+	}
+}
+
+// SendPeerEcho also bounds time spent waiting on a saturated outbound queue.
+func (t *Wrapper) SendPeerEcho(ctx context.Context, packet []byte, permitted func() bool) bool {
+	if len(packet) == 0 || len(packet) > MaxPacketSize || permitted == nil || !permitted() {
+		return false
+	}
+	for !t.outboundMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-t.closed:
+			return false
+		case <-time.After(time.Millisecond):
+		}
+	}
+	defer t.outboundMu.Unlock()
+	if t.outboundClosed || ctx.Err() != nil {
+		return false
+	}
+	select {
+	case t.vectorOutbound <- tunVectorReadResult{data: [][]byte{packet}, permitted: permitted}:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-t.closed:
+		return false
 	}
 }
 

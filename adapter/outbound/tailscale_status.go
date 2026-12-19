@@ -21,7 +21,15 @@ var (
 	errTailscaleNeedsLogin = errors.New("tailscale network needs login")
 )
 
+type TailscaleEchoError struct {
+	Type, Code byte
+	MTU        uint16
+}
+
+func (*TailscaleEchoError) Error() string { return "tailnet peer reported an echo error" }
+
 type TailscaleAccess struct {
+	Echo             bool     `json:"echo,omitempty"`
 	Passthrough      bool     `json:"peer-passthrough,omitempty"`
 	PassthroughPorts string   `json:"peer-passthrough-ports,omitempty"`
 	Ticket           string   `json:"ticket,omitempty"`
